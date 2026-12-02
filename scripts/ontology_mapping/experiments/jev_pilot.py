@@ -56,7 +56,8 @@ python3 experiments/jev_pilot.py run --arm topdown --start root --pilot $X/pilot
 python3 experiments/jev_pilot.py score --pilot $X/pilot_k5anc.jsonl --inputs $J/inputs.json \
     --responses $J/flat.jsonl $J/topdown_*.jsonl --reference gpt-4.1-mini=$X/resp_k5anc_gpt-4.1-mini.jsonl --output $J/score.json
 (add --fake --dry_run to a run for the cost estimate). The API key is read from --api_key_path (default
-~/MicrobeAtlasProject/jev_api_key), or $TYPESAFE_API_KEY if that file is missing.
+~/MicrobeAtlasProject/jev_api_key_lab, the lab-funded key
+used from 2026-12), or $TYPESAFE_API_KEY if that file is missing.
 """
 import argparse
 import asyncio
@@ -813,7 +814,7 @@ def main(argv=None):
         x.add_argument("--min_studies", type=int, default=1)
         x.add_argument("--seed", type=int, default=0)
         x.add_argument("--workers", type=int, default=8, help="requests in flight (TypeSafe rate-limits per organisation)")
-        x.add_argument("--api_key_path", default="~/MicrobeAtlasProject/jev_api_key")
+        x.add_argument("--api_key_path", default="~/MicrobeAtlasProject/jev_api_key_lab")
         x.add_argument("--fake", action="store_true", help="keyword-overlap stand-in for Jev (no network)")
         x.add_argument("--dry_run", action="store_true", help="no cache, no output; with --fake: token count and cost")
     r = sub.add_parser("run")

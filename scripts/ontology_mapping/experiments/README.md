@@ -21,7 +21,7 @@ folds, ≤ 50 samples per study (17.7k samples, 539 studies). Biome excludes hum
 | 6 | Does cleaning Metalog help? | `cleaning_effect.py`, `selective_prediction.py` | Not the model; it changes the measurement. Confidence triage works |
 | 7 | Does hierarchical back-off (+ reranking) help? | `hierarchical_backoff.py`, `draft_biome_label_map.py` | Back-off: +20–30 % coverage at equal accuracy on biome; the biome label map is the larger gain |
 | 7c | Does a real LLM reranker help? | `rerank_pilot.py` | Biome and feature, a little (+2 points overall top-1); material no |
-| 7d | Can Jev (TypeSafe) rerank, choose from the whole slot vocabulary, or walk the ontology top-down? | `jev_pilot.py`, `jev_questions.py`, `jev_baselines.py`, `jev_analyses.py`, `jev_followups.py`, `jev_open_topdown.py` (+ `curated_top_layer.tsv`, `run_jev_followups.sh`) | Rerank: as good as gpt-4.1-mini, cheaper and faster; gated (30 %) +3 / +2 / +1 points overall on random samples, ungated it hurts feature. Whole vocabulary: far below the prototype; vs our best zero-shot retrieval better on biome / material, worse on feature; as extra candidates only +0–2.4 points over the prototype's next 3. Top-down: worst over the slot trees and the whole open ontology; with a curated top layer on par with open + similar samples for feature, a little under for material, and best so far on gated unseen material (CIs include 0) |
+| 7d | Can Jev (TypeSafe) rerank, choose from the whole slot vocabulary, or walk the ontology top-down? | `jev_pilot.py`, `jev_questions.py`, `jev_baselines.py`, `jev_analyses.py`, `jev_followups.py`, `jev_open_topdown.py`, `jev_final_choice.py`, `jev_new_terms.py`, `jev_walk_v2.py`, `jev_papers.py` (+ `curated_top_layer.tsv`, `run_jev_followups.sh`) | Rerank: as good as gpt-4.1-mini, cheaper and faster; gated (30 %) +3 / +2 / +1 points overall on random samples, ungated it hurts feature. Whole vocabulary: far below the prototype; vs our best zero-shot retrieval better on biome / material, worse on feature; as extra candidates only +0–2.4 points over the prototype's next 3. Top-down: worst over the slot trees and the whole open ontology; with a curated top layer on par with open + similar samples for feature, a little under for material, and best so far on gated unseen material (CIs include 0) |
 | 8 | Does the atlas back-off hold outside Metalog? | `gold_check_extract.sh`, `gold_check.py`, `gold_check_sets.py` | At the coarse level, yes for animal / soil / water; abstains more out of domain. Set answers: biome 100 % answered (back-off 58 %), a right term in 98 % of the sets but sets are realm choices |
 | 9 | Do sister studies leak across folds? | `project_groups.py`, `5_evaluate.py --fold_groups` | A little: ~1.3 biome points |
 | 10 | Can we flag samples Metalog does not cover? | `6b_coverage.py`, `coverage_check.py` | Yes (8.5 % of the atlas); within Metalog the probability already holds this signal |
@@ -281,8 +281,8 @@ uses: unseen labels, which only a coarser answer can get right). Slot trees: bio
 
 Dry run (`--fake`, o200k token estimate) for the 1,500 samples: flat $0.56, topdown lca $0.16, topdown root $0.24
 (top-down paths will differ with the real model). Needs `pip install typesafe-sdk==0.7.5` (Python ≥ 3.10; it
-upgrades pydantic to ≥ 2.12, which openai 1.93 accepts) and the API key in `~/MicrobeAtlasProject/jev_api_key` (or
-`$TYPESAFE_API_KEY` if that file is missing).
+upgrades pydantic to ≥ 2.12, which openai 1.93 accepts) and the API key in `~/MicrobeAtlasProject/jev_api_key_lab`
+(the lab-funded key, default from 2026-12; `jev_api_key` before), or `$TYPESAFE_API_KEY` if that file is missing.
 
 ```bash
 cd scripts/ontology_mapping
@@ -559,6 +559,155 @@ Results (exact top-1, root start; `results/score_topdown_open_{gated,random}.jso
   0.52–0.77); errors are often near misses (building → room, oropharynx → respiratory tract, brackish water
   environment → coast) or the "material named as the local environment" group pulling places towards materials
   (marsh → shallow marine sediment). Too specific: material 13–20 %.
+
+Final Choice over the walk's candidates (`jev_final_choice.py`, `run_jev_followups.sh final_choice`, ~$0.8 for both
+sets and both states, $0.97 spent; results below). The walk's pick is the most probable finished path (a product of edge
+probabilities), and the right label often ends a path but loses (gold finished on a path: gated 0.44 / 0.46 / 0.53 vs
+exact 0.23 / 0.25 / 0.31). One more Choice, "which term would curators assign", over every term the walk offered and
+kept in its trace (finished terms, the nodes it passed through, the runners-up at each asked node; walk score = path
+probability, kept down to 0.001, at most 20), with no walk score shown. Four arms as four questions in one request per
+sample (paired, the state paid once): the walk's candidates; + each option's broader terms in the ontology (one is_a
+chain, most general first; LORex: paths matter most); + retrieve-then-choose with similar samples' top 5; both.
+States: the metadata only (as in the walk), and + the 5 similar labelled samples. Biome walks the biome branch,
+feature / material the curated top layer (is_a). Gold among the candidates (walk / + retrieve-then-choose top 5):
+gated 0.78 / 0.92, 0.62 / 0.76, 0.66 / 0.77; random 0.67 / 0.97, 0.81 / 0.89, 0.86 / 0.91 (walk exact: gated 0.23 /
+0.25 / 0.31, random 0.23 / 0.62 / 0.62). Scored against the walk, retrieve-then-choose + similar and the prototype
+with the relation classes of `jev_analyses.py acceptable` (now `make_classifier`), on all and unseen-label samples.
+Tests: `tests/test_jev_final_choice.py` (5).
+
+Results (exact top-1; `results/score_final_{gated,random}.json`; gated biome / feature / material | random):
+
+| | all samples | unseen labels |
+|---|---|---|
+| walk (biome branch; curated) | 0.23 / 0.25 / 0.31 \| 0.23 / 0.62 / 0.62 | 0.26 / 0.10 / 0.31 \| 0.50 / 0.10 / 0.26 |
+| final, + similar samples, walk + broader terms | 0.38 / **0.30** / 0.35 \| 0.42 / **0.66** / 0.71 | 0.16 / 0.10 / 0.26 \| 0.33 / 0.04 / 0.19 |
+| final, + similar samples, + RtC top 5 + broader terms | 0.42 / 0.27 / 0.35 \| 0.66 / 0.62 / **0.73** | 0.18 / 0.13 / 0.25 \| 0.25 / 0.09 / 0.19 |
+| final, + similar samples, + RtC top 5 (no broader terms) | **0.44** / 0.26 / 0.33 \| 0.66 / 0.60 / 0.71 | 0.16 / 0.14 / 0.23 \| 0.25 / 0.09 / 0.23 |
+| retrieve-then-choose + similar samples | 0.41 / 0.25 / 0.33 \| **0.68** / 0.57 / 0.71 | 0.18 / 0.18 / 0.28 \| 0.33 / 0.18 / 0.28 |
+| prototype | 0.33 / 0.22 / **0.36** \| 0.64 / 0.63 / 0.70 | 0 / 0 / 0 \| 0 / 0 / 0 |
+
+- Similar samples in the state are required: without them the final Choice loses to the walk on random feature /
+  material (feature + RtC top 5: 0.12; 270 picks broken), picking natural terms over Metalog's conventions (gut
+  samples: feces, lower digestive tract, digestive system instead of intestine environment; feces for fecal material).
+- With them it beats the walk on all samples (+15 to +43 biome, +4 to +5 feature, +3 to +11 material; significant
+  except gated feature / material) and gives the best numbers so far for gated biome (+RtC top 5: 0.436 vs 0.406,
+  +3.0 [+0.4, +5.5]), random feature (0.656; vs RtC + similar +8.6 [+3.9, +13.2], vs prototype +2.2) and random
+  material (0.726, n.s. vs 0.706 / 0.700); gated feature ties Jev rerank (0.298 vs 0.300).
+- Unseen labels: no gain, mostly losses (gated material 0.31 → 0.25–0.26): with curator examples in view Jev moves
+  to labels other studies used. Keeping the walk's pick when it is a term no other study used restores unseen
+  accuracy but gives back part (biome, material) or all (feature) of the overall gain.
+- Broader terms help without similar samples (random material +6, gated unseen material +7) and are about neutral
+  with them. The RtC top 5 is needed for biome (gold among candidates 0.67–0.78 → 0.92–0.97), neutral or slightly
+  negative for feature, a small plus for material.
+
+Labels no other study used (`jev_new_terms.py`, `run_jev_followups.sh new_terms`, ~$0.9; results pending). On
+unseen-label samples the gold is often written in the metadata (feature 37–39 %, material 26–36 %; "sea grass bed",
+"pond soil", "wood", but also field names and places: "tissue", "inlet"), and nearly all of the walk's unseen feature
+hits come from those samples (0.23 vs 0.01). New candidates = walk candidates + retrieve-then-choose top 20 + terms
+written in the metadata (longest match of a label or synonym), minus every term another study uses: ~22 per sample,
+gold among them on unseen samples 0.72–0.80 (feature / material) and 0.83–1.00 (biome). Two Choices per request:
+`new` (new terms only: accuracy if a detector were perfect) and `mix` (+ the final Choice's pick when it is a seen term:
+seen vs new decided by Jev); states plain / + similar samples. Without API (existing runs): "the walk's or RtC's pick
+if it is a new term written in the metadata, else the final Choice" lifts unseen feature / material by +5 to +10
+points (gated 0.10 → 0.18, 0.26 → 0.31; random 0.04 → 0.14, 0.19 → 0.26) at 0 to −5 points overall.
+Tests: `tests/test_jev_new_terms.py` (4).
+
+Walk v2: which change to the walk helps (`jev_walk_v2.py`, `jev_papers.py`, `run_jev_followups.sh walk_v2` then
+`walk_v2_loo`, claude/jev-walk-v2-design.md; results pending). Eleven switchable changes on the stored walks (biome
+branch; curated top layer; root start): sample side `full_text` (the uncut cleaned record: 20 / 33 % of gated / random
+samples were cut at 1,200 characters; max ~6k) and `paper` (one gpt-5.1 summary per study of its PMC full text, else
+PubMed abstract, from Metalog's pmid / doi: 368 of 483 pilot studies, 73 % of samples); ontology side `full_terms`
+(whole definitions, 15 % of ENVO / UBERON terms were cut at 220 characters, and every synonym, 21 % had more than 3)
+and `parents` (each option's is_a chain and other direct parents); structure and traversal `part_of` (is_a + part_of
+links for feature / material), `average` (running average of relative step scores instead of a product), `merge` (one
+entry per term in the DAG: 19-20 % of curated feature / material nodes have several parents in the tree, and 43-73 %
+of golds sit at or under one; biome branch 1-3 %), `bestfirst` (one shared frontier over all levels, 3 expansions
+per round, run to 3x today's mean questions, 6 / 10 / 10, and scored at 1x / 2x / 3x from the same run: rounds never
+depend on the budget), `calibration` (3 best-scored terms from other branches / levels in every question; their
+probability updates their score and lets them back in), `lookahead` (the 3 narrower terms closest to the sample by
+retrieval, shown) and `shortcuts` (the 3 deeper terms closest to the sample, selectable: level skipping). The right
+term needs 4+ questions from the root for 55 / 71 % of feature and 36 / 22 % of material samples (gated / random; up
+to 8), which is why today's budget could hold the best-first walk back. Every arm also asks a final Choice over its candidates (<= 30,
+finished first) twice: with the 5 similar samples in the state (Metalog's conventions) and without (discovery: similar
+samples pull unseen-label samples to familiar labels). `score` reports exact (both modes), IC credit, macro by label,
+selection accuracy when gold is among the candidates, accuracy-coverage curves of the back-off (neither the walk's
+average score nor the final Choice's probabilities are calibrated), and the subsets unseen / seen labels (per label
+for unseen), with a paper, gold under a multi-parent term, gold 4+ questions deep; a sample in both sets counts once
+when pooled (46 rows overlap). Primary comparisons, fixed before the run and Holm-adjusted (6): per slot, full at 3x
+- base on final exact (all samples) and on final exact without similar samples (unseen labels); the rest is
+exploratory. Arms: base, full, +X (add-one), -X (leave-one-out). `base` replays the stored walks from the cache
+(checked: all 13,089 walk requests replay and give the stored traces and terminals, both sets). Stage 1 (base, full,
+add-ones; ~$23 of Jev from fake dry runs + ~$10-15 of gpt-5.1) shows full@1x / 2x / 3x; stage 2 runs the leave-one-out
+arms at the budget where full stops improving (LOO_MULT: ~$28 at 1x, ~$48 at 2x, ~$70 at 3x for both sets).
+Lockbox (`jev_walk_v2.py lockbox`, frozen 2026-12-01 before any v2 result: `followups/lockbox_studies.tsv`): the 69
+Metalog studies whose project group no Jev / rerank pilot touched (478 of 547 groups are used), 2,806 samples (736
+biome, 2,718 feature / material labelled), mostly human gut cohorts (Poyet_2019_BIOML 563); only base and the
+pre-registered configuration run there, capped per study as in training. Caveat: these studies were in the training
+set of the prototype's CV and in view when the curated top layer was built. After a Codex review: late evidence for a
+DAG term (second parent, calibration observation) is now pushed down to what was already expanded below it, and
+nodes passed without a question no longer raise the average score.
+Unseen-label set, the default of `run_jev_followups.sh walk_v2` (the pilots' unseen labels are too few: 10 / 70 / 70
+studies, intervals of 7-9 points): `jev_walk_v2.py build_unseen` holds out every label used by <= 4 project groups in
+the development view (26 biome, 173 feature, 156 material labels; a rule fixed before any result) and takes every
+Metalog sample with such a label outside the lockbox, <= 3 per label-study pair: 101 / 700 / 582 samples, 38 / 249 /
+211 label-study pairs from 32 / 194 / 138 studies (about half are labels of one project group). A held-out label stays
+an ontology term (tree, options, look-ahead, shortcuts, final candidates); only Metalog's use of it is removed: no
+similar sample carries it and Jev's "narrower terms include" lists no longer favour it (`run --holdout`).
+Development view (every build, run and score): the lockbox studies are out of everything sample-derived (similar-sample
+pools, the label usage behind Jev's vocabulary lists and the held-out rule), and a sample's whole project group, not
+only its study, is left out of its examples and lists (checked on the VM build: 0 lockbox samples, 0 held-out labels
+among 6,915 examples). With it, the pilots' base walk no longer replays entirely from the stored walks (their
+vocabulary lists change); `run --lockbox '' --project_groups ''` still replays them exactly (engine check).
+Score: unit = label-study pair, clusters = project groups; subsets: labels of one project group vs 2-4, gold a curated
+anchor or not (the curated layer was built with every label in view: the non-anchor part is the clean measurement).
+Primary family (Holm, 6): per slot, full@3x - base on final exact without and with similar samples, macro by label
+(each held-out label counts once, clusters = labels), always printed beside full@1x - base (the same system at today's
+budget). Costs (fake dry runs): stage 1 ~$11 of Jev + ~$5-8 of gpt-5.1, stage 2 ~$14 / $28 / $41 at 1x / 2x / 3x.
+`WALK_SETS="gated random"` runs the pilots (all labels; similar samples recomputed in the development view).
+Confirmation, once, at the end (`LOCKBOX_ARM=<frozen arm> walk_v2_lockbox`): `build_lockbox` (430 lockbox samples, <= 3
+per pair, the same held-out labels; 34 unseen-label pairs, so it confirms overall and convention effects, hardly
+unseen-label ones), base and the frozen arm only (`run --confirm`; any other run refuses lockbox samples), ~$2.
+Nothing is paid twice: every output records the content hashes of its inputs and of the code that writes the
+questions, `run` skips an arm only when they all match, Jev answers are cached per request, papers per study, and the
+build steps are skipped when their files exist.
+Semantic slot graph as the top layer (2026-12-01; `semantic_slot_graph.py`, `semantic_slot_graph.md`): the old trees
+(biome branch; curated feature / material layer) can be replaced by the compiled slot graph: answer eligibility from
+`semantic_slot_slices.tsv` (is_a only; slice roots are navigation nodes, not answers), navigation from
+`semantic_top_layer.tsv` (virtual groups and categories, rewritten for a top-down walk: names and descriptions true of
+everything below the anchors, no nested anchors, grab-bag anchors split; every Metalog feature / biome label under a
+named category; fallbacks enter at the unclaimed remainder first), part_of
+followed below the UBERON / PO anatomy roots whatever `--links` says. `jev_walk_v2.py semantic_inputs` writes
+`inputs_semantic.json` (no embeddings: the stored inputs + graph + term text + part_of; prints the audit); the walk
+selects the semantic tree for every slot when the inputs hold a graph (the `part_of` arm then only changes option text).
+FOODON: four fermented-food terms are provisionally allowed in material and **need human review** (see the .md).
+Scoring on golds valid for the slot: `score --slot_graph inputs_semantic.json` adds the subsets "valid for the slot",
+"not valid for the slot" and "unseen labels, valid for the slot", and scores the primary family on the valid golds
+(a gold in the wrong slot, e.g. a material used as a feature, has no right answer in the slot's tree; it is a
+cleaning question). On the unseen-label set: biome 95 / 101, feature 516 / 700, material 297 / 582 samples are valid.
+The old curated feature tree held 82 % of the valid feature golds (semantic 100 %) and 91 % of the invalid ones
+(material 99 % / 37 %). Before stage 1:
+`run_jev_followups.sh walk_v2_layers` runs base over both layers on the unseen-label set (~$0.45 + ~$0.60 of Jev, fake
+dry runs) and `compare_layers` reports, on the same samples and per validity subset, gold in tree / scored / among
+candidates, walk / final / final plain exact, IC credit, questions and cost, with differences macro by label (label
+bootstrap) and by pair (project-group bootstrap). The unseen set's `retrieved` lists cover ENVO / UBERON only (no PO /
+FOODON): look-ahead and shortcuts on the semantic layer cannot point at those until `build_unseen` retrieves over the
+graph's answers (base uses neither).
+First comparison (base, unseen-label set, first semantic version; `claude/semantic-layer-comparison-results.md`):
+feature +0.069 (coverage only), material −0.101, biome 0; most material losses are the layer pulling the walk to
+UBERON / PO while Metalog labels ENVO "... material" terms. Hence `run --slot_guidance` (a run option, not an arm; in
+the run fingerprint only when on): the state gets `labelling_convention` (material: use ENVO's "... material" terms
+for host and plant substances, UBERON / PO only when ENVO has none; `jev_questions.GUIDANCE`) and every walk and final
+question ends "Follow `labelling_convention`". Material is scored with `final exact or twin` (the same substance named
+by the other ontology counts: Metalog uses urine and mucus from UBERON, fecal / saliva / CSF material from ENVO), also
+in the primary family. `walk_v2_layers` now runs old, semantic and semantic + guidance and compares the three.
+Layer comparison on all three sets (`claude/semantic-layer-comparison-results.md`): feature +0.095 / +0.069 / +0.113
+(unseen / gated / random, all significant), material +0.03 / +0.02 / +0.04, biome +0.01 / +0.06 / +0.02; slot
+guidance 0 / −0.02 / −0.06. Decision (2026-12-02): every walk v2 stage (walk_v2, walk_v2_loo, walk_v2_lockbox and
+their scores) uses the semantic layer (`$SEM` = `followups/inputs_semantic.json`, made by `semantic_inputs` when
+missing) and scores with `--slot_graph`; no slot guidance. The layer comparison keeps the old layer's base runs as
+`<set>old_v2_base.jsonl`, so `<set>_v2_base.jsonl` is stage 1's (semantic) base. With the semantic inputs, the score's
+"curated anchor" subsets refer to the semantic layer's anchors.
+Tests: `tests/test_jev_walk_v2.py` (40), `tests/test_jev_papers.py` (5), `tests/test_semantic_slot_graph.py` (6).
 
 MIxS / ENVO guidance used for the slots: env_local_scale = ENVO terms of smaller grain than the biome, or for host
 samples anatomical terms (UBERON, PO); env_medium = ENVO environmental material, or for host samples anatomical terms

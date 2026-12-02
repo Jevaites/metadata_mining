@@ -556,22 +556,17 @@ def topdown_width(args):
                       f"not reachable {np.mean(fate == 'not reachable'):.2f}" + (f" | replay differs on {mismatch}" if mismatch else ""))
 
 
-def acceptable(args):
-    """How wrong are the wrong answers? Every method's top-1 on both sample sets, sorted into exclusive classes in this
-    order: exact; broader (an is_a ancestor of gold); narrower (an is_a descendant, i.e. right but more specific than the
-    curators); equivalent (an automatic synonym pair, or a pair curators used for near-identical samples in >= 2 study
-    pairs: acceptable_answers.py's synonym and co-label rules; the co-labels here are not restricted to other folds, so
-    a ceiling); facet (a direct non-is_a ENVO relation: ocean / sea water, river / river water; UBERON relations are not
-    loaded); none (abstained); wrong. Also the IC credit for broader answers (IC(answer) / IC(gold), IC = -log share of
-    the slot's labels at or below the term) and "acceptable" = any of the classes but wrong and none. Methods: the
-    prototype, Jev rerank / vocabulary, the slot-tree walks, retrieve-then-choose (+ similar samples) and every open
-    top-down run in followups/results ({set}_td_*.jsonl). Two tables per set: all samples, and samples whose label no
-    other study used (unseen labels). Rules and data from claude/label-equivalence-and-acceptable-answers.md
-    (experiments/acceptable_answers/, envo.obo)."""
+CLASSES = ["exact", "broader", "narrower", "equivalent", "facet", "none", "wrong"]
+
+
+def make_classifier(acceptable_dir, envo_obo):
+    """-> classify(ctx, slot, gold, pick): the first of CLASSES that applies. exact; none (no pick); broader (an is_a
+    ancestor of gold); narrower (an is_a descendant); equivalent (an automatic synonym pair, or a pair curators used for
+    near-identical samples in >= 2 study pairs: acceptable_answers.py's synonym and co-label rules, co-labels not
+    restricted to other folds, so a ceiling); facet (a direct non-is_a ENVO relation either way); wrong."""
     import csv
-    import glob
     from acceptable_answers import envo_relations
-    A = path(args.acceptable_dir)
+    A = path(acceptable_dir)
     syn = set()
     with open(os.path.join(A, "synonym_candidates.tsv")) as fh:
         for r in csv.DictReader(fh, delimiter="\t"):
@@ -581,10 +576,7 @@ def acceptable(args):
         for r in csv.DictReader(fh, delimiter="\t"):
             if int(r["study_pairs"]) >= 2:
                 colab.setdefault(r["slot"], set()).add(tuple(sorted((r["term_a"], r["term_b"]))))
-    relations = envo_relations(args.envo_obo)
-    J = path(args.jev)
-    F, O = f"{J}/followups", f"{J}/followups/results"
-    classes = ["exact", "broader", "narrower", "equivalent", "facet", "none", "wrong"]
+    relations = envo_relations(envo_obo)
 
     def classify(ctx, slot, g, p):
         pair = tuple(sorted((g, p or "")))
@@ -601,7 +593,26 @@ def acceptable(args):
         if any(o_ == t for a, t in [(g, p), (p, g)] for _, o_ in relations.get(a, ())):
             return "facet"
         return "wrong"
+    return classify
 
+
+def acceptable(args):
+    """How wrong are the wrong answers? Every method's top-1 on both sample sets, sorted into exclusive classes in this
+    order: exact; broader (an is_a ancestor of gold); narrower (an is_a descendant, i.e. right but more specific than the
+    curators); equivalent (an automatic synonym pair, or a pair curators used for near-identical samples in >= 2 study
+    pairs: acceptable_answers.py's synonym and co-label rules; the co-labels here are not restricted to other folds, so
+    a ceiling); facet (a direct non-is_a ENVO relation: ocean / sea water, river / river water; UBERON relations are not
+    loaded); none (abstained); wrong. Also the IC credit for broader answers (IC(answer) / IC(gold), IC = -log share of
+    the slot's labels at or below the term) and "acceptable" = any of the classes but wrong and none. Methods: the
+    prototype, Jev rerank / vocabulary, the slot-tree walks, retrieve-then-choose (+ similar samples) and every open
+    top-down run in followups/results ({set}_td_*.jsonl). Two tables per set: all samples, and samples whose label no
+    other study used (unseen labels). Rules and data from claude/label-equivalence-and-acceptable-answers.md
+    (experiments/acceptable_answers/, envo.obo)."""
+    import glob
+    classify = make_classifier(args.acceptable_dir, args.envo_obo)
+    J = path(args.jev)
+    F, O = f"{J}/followups", f"{J}/followups/results"
+    classes = CLASSES
     for name, pf, inp, fl, folder in sets(args):
         # the largest term set available, so that ancestors of open picks (any ENVO / UBERON term) are known
         big = next((f for f in (f"{F}/inputs_{name}_topdown_open.json", f"{F}/inputs_{name}_open_similar.json")

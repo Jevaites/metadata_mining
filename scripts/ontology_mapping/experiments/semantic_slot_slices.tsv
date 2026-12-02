@@ -1,0 +1,58 @@
+slot	profile	action	root_id	root_label	membership_edges	traversal_edges	root_is_answer	rationale
+biome	core	include	ENVO_00000428	biome	is_a	is_a		A biome answer must be the biome class itself or an is_a descendant; the root itself is a navigation node, not a useful final answer.
+feature	core	include	ENVO_01000813	astronomical body part	is_a	is_a		Geographic, hydrographic, terrestrial and other local physical features are represented below this ENVO branch; its abstract upper nodes should be collapsed for traversal.
+feature	core	include	ENVO_01000254	environmental system	is_a	is_a		Local environments and ecosystems, including natural, anthropogenic and organism-associated systems.
+feature	core	include	ENVO_01000408	environmental zone	is_a	is_a		Spatial zones determined by environmental systems or processes.
+feature	core	include	ENVO_01001813	construction	is_a	is_a		Buildings, rooms, infrastructure and other constructed local environments.
+feature	core	include	ENVO_01000281	layer	is_a	is_a		Water-column, atmospheric, soil and other spatial layers used as local-scale environments.
+feature	core	include	UBERON_0001062	anatomical entity	is_a	is_a|part_of		Animal host body sites. part_of is allowed for navigation, but does not establish answer membership by itself.
+feature	core	include	PO_0025131	plant anatomical entity	is_a	is_a|part_of		Plant body sites such as roots, leaves, stems and reproductive structures.
+feature	core	include	ENVO_01001691	mass of compounded environmental materials	is_a	is_a		Added 2026-12-01: glaciers, ice sheets, snowpacks, microbial mats, biofilms and organic falls are local environments sampled in place (Metalog: ice sheet 34, microbial mat 25 feature samples); they sat only under mass of environmental material, which feature excluded wholesale.
+feature	core	include	ENVO_01000293	ice mass	is_a	is_a		Added 2026-12-01: sea ice, ice floes, icebergs and ice shelves are local environments (same reason as above).
+feature	core	include	ENVO_00003074	manufactured product	is_a	is_a		Added 2026-12-01: bioreactors, mesocosms, ballast tanks, vehicles, plumbing fixtures and furniture are built-environment sampling sites (Metalog: bioreactor 68, anaerobic bioreactor 32, mesocosm 40, ballast tank 28 feature samples).
+feature	core	exclude	ENVO_00000428	biome	is_a			Broad-scale biomes belong in env_broad_scale, not env_local_scale.
+feature	core	exclude	ENVO_00010483	environmental material	is_a			Materials belong in env_medium; use a corresponding environment or feature term when one exists.
+feature	core	exclude	UBERON_0000463	organism substance	is_a			Body products and secretions belong in material.
+feature	core	exclude	UBERON_0000105	life cycle stage	is_a			A developmental stage is neither a sampling site nor a local environment.
+feature	core	exclude	FOODON_00002403	food material	is_a			Food is sampled material, not a local environment.
+feature	core	exclude	ENVO_2000000	chemical product	is_a			Added 2026-12-01: chemical products are materials, not sites.
+feature	core	exclude	ENVO_03510010	dye	is_a			Added 2026-12-01: dyes are materials, not sites.
+feature	core	exclude	ENVO_01001688	mass of fluid	is_a			Added 2026-12-01 (replaces the wholesale exclusion of mass of environmental material): masses of gas or liquid are media.
+feature	core	exclude	ENVO_01003002	particle	is_a			Added 2026-12-01: sand grains, microplastic particles and droplets are portions of material.
+feature	core	exclude	ENVO_00000339	piece of rock	is_a			Added 2026-12-01: a piece of rock is a portion of material.
+feature	core	exclude	ENVO_01000776	piece of plastic	is_a			Added 2026-12-01: a piece of plastic is a portion of material.
+feature	core	exclude	ENVO_00002035	meteorite	is_a			Added 2026-12-01: meteorites are objects, not local environments.
+feature	core	exclude	UBERON_0005423	developing anatomical structure	is_a			Added 2026-12-01: embryonic and other developing anatomy (433-613 terms, no Metalog use) is excluded on the same ground as life-cycle stages; adult anatomy covers the sampled sites.
+feature	core	exclude	UBERON_0005291	embryonic tissue	is_a			Added 2026-12-01: embryonic tissue (396 terms, no Metalog use); see developing anatomical structure.
+feature	core	exclude	ENVO_03501354	steel	is_a			Added 2026-12-01 (navigation review): a manufactured product that is a material (mass noun), not an object or place the sample was taken from; it belongs to env_medium, if anywhere.
+feature	core	exclude	ENVO_03510004	hydraulic fluid	is_a			Added 2026-12-01 (navigation review): a manufactured product that is a material (mass noun), not an object or place the sample was taken from; it belongs to env_medium, if anywhere.
+feature	core	exclude	ENVO_03510021	varnish	is_a			Added 2026-12-01 (navigation review): a manufactured product that is a material (mass noun), not an object or place the sample was taken from; it belongs to env_medium, if anywhere.
+feature	core	exclude	ENVO_03600022	vinasse	is_a			Added 2026-12-01 (navigation review): a manufactured product that is a material (mass noun), not an object or place the sample was taken from; it belongs to env_medium, if anywhere.
+feature	core	exclude	ENVO_03600046	processed tobacco	is_a			Added 2026-12-01 (navigation review): a manufactured product that is a material (mass noun), not an object or place the sample was taken from; it belongs to env_medium, if anywhere.
+feature	core	exclude	ENVO_03510002	automatic transmission fluid	is_a			Added 2026-12-01 (navigation review): a manufactured product that is a material (mass noun), not an object or place the sample was taken from; it belongs to env_medium, if anywhere.
+feature	core	exclude	ENVO_03510005	motor oil	is_a			Added 2026-12-01 (navigation review): a manufactured product that is a material (mass noun), not an object or place the sample was taken from; it belongs to env_medium, if anywhere.
+feature	core	exclude	ENVO_03510014	India ink	is_a			Added 2026-12-01 (navigation review): a manufactured product that is a material (mass noun), not an object or place the sample was taken from; it belongs to env_medium, if anywhere.
+feature	core	exclude	ENVO_03510017	fountain pen ink	is_a			Added 2026-12-01 (navigation review): a manufactured product that is a material (mass noun), not an object or place the sample was taken from; it belongs to env_medium, if anywhere.
+feature	core	exclude	ENVO_03510030	vitreous enamel	is_a			Added 2026-12-01 (navigation review): a manufactured product that is a material (mass noun), not an object or place the sample was taken from; it belongs to env_medium, if anywhere.
+feature	core	exclude	ENVO_03510034	turpentine	is_a			Added 2026-12-01 (navigation review): a manufactured product that is a material (mass noun), not an object or place the sample was taken from; it belongs to env_medium, if anywhere.
+feature	core	exclude	ENVO_03510035	naphtha	is_a			Added 2026-12-01 (navigation review): a manufactured product that is a material (mass noun), not an object or place the sample was taken from; it belongs to env_medium, if anywhere.
+feature	core	exclude	ENVO_00003893	cosmetic product	is_a			Added 2026-12-01 (navigation review): a manufactured product that is a material (mass noun), not an object or place the sample was taken from; it belongs to env_medium, if anywhere.
+feature	core	exclude	ENVO_03600040	fermentation starter	is_a			Added 2026-12-01 (navigation review): a manufactured product that is a material (mass noun), not an object or place the sample was taken from; it belongs to env_medium, if anywhere.
+feature	core	exclude	ENVO_01001120	animal manure product	is_a			Added 2026-12-01 (navigation review): a manufactured product that is a material (mass noun), not an object or place the sample was taken from; it belongs to env_medium, if anywhere.
+feature	core	exclude	ENVO_02000043	biological product	is_a			Added 2026-12-01 (navigation review): a manufactured product that is a material (mass noun), not an object or place the sample was taken from; it belongs to env_medium, if anywhere.
+material	core	include	ENVO_00010483	environmental material	is_a	is_a		The primary ENVO branch for environmental material.
+material	core	include	ENVO_01001686	mass of environmental material	is_a	is_a		Some valid material portions are represented in this separate ENVO branch.
+material	core	include	UBERON_0000463	organism substance	is_a	is_a		Body products and secretions such as feces, saliva, mucus, blood, milk and urine.
+material	core	include	UBERON_0000479	tissue	is_a	is_a|part_of	yes	Biopsy and tissue material; part_of may help navigation but does not add arbitrary anatomical sites to the material vocabulary. 'tissue' itself stays an answer: Metalog curators use it for biopsy samples (32 samples).
+material	core	include	PO_0025161	portion of plant substance	is_a	is_a		Plant-derived mass material such as latex, resin or gum; unlike a leaf or whole plant, this satisfies the MIxS mass/volume-noun rule.
+material	core	include	PO_0009007	portion of plant tissue	is_a	is_a		Plant tissue used as a medium; discrete plant organs and whole plants remain feature terms.
+material	mass_noun_review	include	FOODON_00002403	food material	is_a	is_a		Candidate pool only: admit an individual FOODON descendant as an answer only after confirming that its label denotes a mass or volume, not a discrete countable food item.
+material	specimen_extension	include	UBERON_0000465	material anatomical entity	is_a	is_a|part_of		Non-MIxS permissive profile for projects that intentionally record a discrete solid specimen as env_medium; never mix this profile into the core evaluation.
+material	specimen_extension	include	PO_0009011	plant structure	is_a	is_a|part_of		Non-MIxS permissive profile for projects that intentionally record a leaf, root or other discrete plant specimen as env_medium.
+material	core	exclude	ENVO_01001122	gas planet	is_a			Ontology multiple inheritance places planets below mass of environmental material, but planets are not environmental media.
+material	core	exclude	ENVO_01000801	star	is_a			Ontology multiple inheritance places stars below mass of environmental material, but stars are not environmental media.
+material	core	exclude	ENVO_01000637	outer space	is_a			Outer space is a local context, not a mass or volume medium.
+material	core	exclude	ENVO_01001814	organic object	is_a			Discrete countable objects such as carcasses, organs and root nodules do not satisfy the MIxS mass/volume-noun rule.
+material	core	exclude	UBERON_0000105	life cycle stage	is_a			A developmental stage is not a material.
+material	core	exclude	UBERON_0005423	developing anatomical structure	is_a			Added 2026-12-01: embryonic and other developing anatomy (433-613 terms, no Metalog use) is excluded on the same ground as life-cycle stages; adult anatomy covers the sampled sites.
+material	core	exclude	UBERON_0005291	embryonic tissue	is_a			Added 2026-12-01: embryonic tissue (396 terms, no Metalog use); see developing anatomical structure.

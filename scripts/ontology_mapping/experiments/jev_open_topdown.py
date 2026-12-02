@@ -59,6 +59,7 @@ from common import SLOTS, path  # noqa: E402
 from hierarchy import NO_ANSWER  # noqa: E402
 import jev_pilot as jp  # noqa: E402
 import jev_questions as W  # noqa: E402
+import semantic_slot_graph as SG  # noqa: E402
 from rerank_prompt import count_tokens  # noqa: E402
 
 BIOME_ROOT = "ENVO_00000428"
@@ -75,6 +76,14 @@ def is_open_term(t):
     return t.startswith(("ENVO_", "UBERON_"))
 
 
+def is_semantic_term(t):
+    return t.startswith(SG.SUPPORTED_PREFIXES)
+
+
+def is_virtual(t):
+    return str(t).startswith(("CUR:", "SEM:"))
+
+
 def open_roots(terms):
     """The 11 meaningful roots: anatomical entity + the parentless ENVO classes named in ENVO_ROOT_LABELS."""
     roots = [UBERON_ROOT] if UBERON_ROOT in terms else []
@@ -86,13 +95,15 @@ def open_roots(terms):
 
 # ----------------------------------------------------------------------------- the trees
 class Forest:
-    """ENVO + UBERON as children / descendant sets, and the trees the walk runs on (cached)."""
+    """Ontology children / descendant sets, and the trees the walk runs on (cached)."""
 
-    def __init__(self, ctx, roots, links="isa", curated=None):
+    def __init__(self, ctx, roots, links="isa", curated=None, semantic=None):
         """links: 'isa' (is_a only) or 'both' (is_a + part_of: a node's children also hold the terms that are part of
-        it; needs the part_of lists of `add_links`). curated: rows of the curated top layer (load_curated)."""
-        self.ctx, self.links, self.curated = ctx, links, curated or []
-        keep = {t for t in ctx.terms if is_open_term(t)}
+        it; needs the part_of lists of `add_links`). curated: rows of the old curated top layer (load_curated).
+        semantic: a compiled semantic_slot_graph embedded in the inputs file."""
+        self.ctx, self.links, self.curated, self.semantic = ctx, links, curated or [], semantic
+        keep = (set().union(*(set(v) for v in semantic["nodes"].values())) if semantic
+                else {t for t in ctx.terms if is_open_term(t)})
         self.kids = defaultdict(list)
         for t in sorted(keep):
             for p in ctx.terms[t]["parents"]:
@@ -109,8 +120,16 @@ class Forest:
             for a in ctx.anc.get(t, ()):
                 if a in keep:
                     self.desc[a].add(t)
+        # semantic graph: part_of links are followed downward only from the nodes below a slice root whose
+        # traversal_edges list part_of (UBERON / PO anatomy), whatever --links says; answers never change
+        self.part_of_from = set()
+        if semantic:
+            for slot, tv in (semantic.get("traversal") or {}).items():
+                nodes = set(semantic["nodes"].get(slot, []))
+                for r in tv.get("part_of_roots", []):
+                    self.part_of_from |= {t for t in nodes if t == r or r in ctx.anc.get(t, ())}
         self.roots = [r for r in roots if r in keep]
-        self.open = set(self.roots).union(*[self.desc[r] for r in self.roots])
+        self.open = set(self.roots).union(*[self.desc[r] for r in self.roots]) if self.roots else set()
         self.branch = {BIOME_ROOT} | self.desc[BIOME_ROOT]
         self._trees = {}
 
@@ -118,14 +137,16 @@ class Forest:
         return len(self.desc[t]) + 1
 
     def kd(self, t):
-        """Children by the chosen links."""
+        """Children by the chosen links (semantic graph: is_a, + part_of below the slices that allow it)."""
+        if self.semantic:
+            return sorted(set(self.kids[t]) | set(self.part_kids[t])) if t in self.part_of_from else self.kids[t]
         if self.links == "both":
             return sorted(set(self.kids[t]) | set(self.part_kids[t]))
         return self.kids[t]
 
     def dsc(self, t):
         """Descendants by the chosen links."""
-        if self.links != "both":
+        if self.links != "both" and not (self.semantic and self.part_of_from):
             return self.desc[t]
         if t not in self._desc_both:
             seen, stack = set(), list(self.kd(t))
@@ -156,7 +177,12 @@ class Forest:
 
     def tree(self, name, slot, study):
         """-> {name, nodes, top (the root's children), answers}. biome always walks the biome branch."""
-        if slot == "biome":
+        if name == "semantic":
+            if not self.semantic:
+                raise SystemExit("tree semantic needs semantic_graph in the inputs file (re-run build with "
+                                 "--semantic_slices)")
+            key = ("semantic", slot)
+        elif slot == "biome":
             key = ("branch",)
         elif name == "auto":
             key = ("open",)
@@ -167,7 +193,7 @@ class Forest:
         else:
             raise ValueError(f"unknown tree {name}")
         if key not in self._trees:
-            virtual = {}
+            virtual, semantic_vbelow = {}, {}
             if key[0] == "branch":
                 nodes, top, tname = self.branch, [c for c in self.kids[BIOME_ROOT] if c in self.branch], "branch"
             elif key[0] == "open":
@@ -175,19 +201,82 @@ class Forest:
             elif key[0] == "climb":
                 top = self.climb_cover(self.ctx.vocab(slot, study)[0], key[1])
                 nodes, tname = set(top).union(*[self.desc[x] for x in top]), f"climb{key[1]}"
+            elif key[0] == "semantic":
+                nodes = set(self.semantic["nodes"][slot])
+                top, virtual, semantic_vbelow = self.semantic_top(slot, nodes)
+                tname = "semantic"
             else:
                 top, virtual = self.curated_top(slot)
                 anchors = {a for v, kids in virtual.items() for a in kids if a not in virtual}
                 nodes, tname = set(anchors).union(*[self.dsc(a) for a in anchors]), "curated"
-            if self.links == "both" and key[0] != "curated":
+            if self.links == "both" and key[0] not in ("curated", "semantic"):
                 nodes = set(nodes).union(*[self.dsc(x) for x in top])
-            answers = nodes - set(self.roots) - NO_ANSWER - {BIOME_ROOT}
-            vbelow = {}
+            answers = (set(self.semantic["answers"][slot]) if key[0] == "semantic"
+                       else nodes - set(self.roots) - NO_ANSWER - {BIOME_ROOT})
+            vbelow = dict(semantic_vbelow)
             for v in sorted(virtual, key=lambda x: x.count(":C:"), reverse=True):  # categories, then groups
-                vbelow[v] = set().union(*[vbelow.get(k) or ({k} | self.dsc(k)) & nodes for k in virtual[v]])
-            self._trees[key] = {"name": tname + ("_both" if self.links == "both" else ""), "nodes": nodes, "top": top,
+                if v not in vbelow:
+                    vbelow[v] = set().union(*[vbelow.get(k) or ({k} | self.dsc(k)) & nodes for k in virtual[v]])
+            suffix = "_both" if self.links == "both" and key[0] != "semantic" else ""
+            self._trees[key] = {"name": tname + suffix, "nodes": nodes, "top": top,
                                 "answers": answers, "virtual": virtual, "vbelow": vbelow}
         return self._trees[key]
+
+    def semantic_top(self, slot, nodes):
+        """Virtual semantic groups/categories. Fallback categories advertise only the unclaimed remainder."""
+        rows = [r for r in self.semantic["navigation"].get(slot, []) if r["anchor_id"] in nodes]
+        if not rows:
+            raise SystemExit(f"semantic graph has no navigation layer for {slot}")
+        cats, order = {}, []
+        for r in rows:
+            key = (r["group"], r["category"])
+            if key not in cats:
+                cats[key] = {"rows": [], "mode": r.get("mode", "include") or "include"}
+                order.append(key)
+            cats[key]["rows"].append(r)
+        base = {}
+        for key, value in cats.items():
+            base[key] = set().union(*[({r["anchor_id"]} | self.dsc(r["anchor_id"])) & nodes
+                                      for r in value["rows"]])
+        claimed = set().union(*(base[k] for k in order if cats[k]["mode"] not in ("fallback",)))
+        above_claimed = set().union(*(self.ctx.anc.get(t, set()) for t in claimed)) if claimed else set()
+
+        top, virtual, vbelow = [], {}, {}
+        for group, category in order:
+            value = cats[(group, category)]
+            scope = base[(group, category)] - claimed if value["mode"] == "fallback" else base[(group, category)]
+            if not scope & set(self.semantic["answers"][slot]):
+                continue
+            g, c = f"SEM:{slot}:G:{group}", f"SEM:{slot}:C:{category}"
+            r0 = value["rows"][0]
+            for v, name, desc in ((g, group, r0["group_description"]),
+                                  (c, category, r0["category_description"])):
+                if v not in self.ctx.terms:
+                    self.ctx.terms[v] = {"label": name, "synonyms": [], "definition": desc, "parents": []}
+            if g not in virtual:
+                top.append(g)
+                virtual[g] = []
+                vbelow[g] = set()
+            virtual[g].append(c)
+            vbelow[g] |= scope
+            vbelow[c] = scope
+            if value["mode"] == "fallback":
+                # Enter below the broad anchor, at the tops of what no named category holds. The residual has two
+                # parts: terms with nothing claimed below them (the real remainder: offered first, most specific
+                # entry points) and abstract ancestors of claimed terms (e.g. 'material anatomical entity'), offered
+                # after them only so that every residual term stays reachable.
+                anchors = {r["anchor_id"] for r in value["rows"]}
+                residual = scope - anchors
+                pure, broad = residual - above_claimed, residual & above_claimed
+
+                def tops(part):
+                    return sorted(t for t in part
+                                  if not ({p for p in self.ctx.terms[t].get("parents", []) if p in part}))
+                frontier = tops(pure) + tops(broad)
+                virtual[c] = frontier or sorted(anchors & scope)
+            else:
+                virtual[c] = list(dict.fromkeys(r["anchor_id"] for r in value["rows"]))
+        return top, virtual, vbelow
 
     def curated_top(self, slot):
         """The curated top layer of one slot as virtual nodes: ROOT -> groups -> categories -> anchor terms. The
@@ -456,11 +545,12 @@ def load_forest(inputs_path, args):
     if links == "both" and not any("part_of" in v for v in inputs["terms"].values()):
         raise SystemExit(f"--links both needs part_of links in {inputs_path}: run `add_links` first")
     curated = load_curated(args.curated) if getattr(args, "tree", "") == "curated" else None
-    return Forest(ctx, inputs.get("open_roots") or open_roots(inputs["terms"]), links=links, curated=curated)
+    return Forest(ctx, inputs.get("open_roots") or open_roots(inputs["terms"]), links=links, curated=curated,
+                  semantic=inputs.get("semantic_graph"))
 
 
 def add_links(args):
-    """Add part_of parents (ENVO BFO:0000050, UBERON part_of) from the OBO files to every open term of an inputs
+    """Add part_of parents from the OBO files to every supported term of an inputs
     file (term['part_of'])."""
     inputs = json.load(open(path(args.inputs)))
     part = defaultdict(set)
@@ -478,7 +568,7 @@ def add_links(args):
                     part[cur].add(f_[2].replace(":", "_"))
     n = 0
     for t, v in inputs["terms"].items():
-        if is_open_term(t):
+        if is_semantic_term(t):
             v["part_of"] = sorted(p for p in part.get(t, ()) if p in inputs["terms"])
             n += len(v["part_of"])
     json.dump(inputs, open(path(args.output or args.inputs), "w"))
@@ -487,7 +577,7 @@ def add_links(args):
 
 def run(args):
     pilot = [o for o in jp.read_jsonl(args.pilot) if o["slot"] in args.slots]
-    if args.tree != "auto":
+    if args.tree not in ("auto", "semantic"):
         pilot = [o for o in pilot if o["slot"] != "biome"]  # biome only walks its branch (--tree auto)
     if args.unseen_only:
         pilot = [o for o in pilot if o["gold"] not in seen_labels(args, o)]
@@ -542,14 +632,32 @@ def build(args):
     resp = {(r["slot"], r["sample_id"]): r for r in jp.read_jsonl(args.open_responses)} if args.open_responses else {}
     T = jb.load_training(args)
     terms = T.terms
-    keep = np.array([is_open_term(t) for t in terms["term_id"]])
-    info = {t: {"label": l, "synonyms": [s for s in syn.split("||") if s][:3], "definition": d[:220],
-                "parents": sorted({p for p in par.split("||") if p})}
-            for t, l, syn, d, par, k in zip(terms["term_id"], terms["label"], terms["synonyms"], terms["definition"],
-                                            terms["parents"], keep) if k}
+    semantic = None
+    if args.semantic_slices:
+        all_keep = np.array([is_semantic_term(t) for t in terms["term_id"]])
+        all_info = {t: {"label": l, "synonyms": [s for s in syn.split("||") if s][:3], "definition": d[:220],
+                        "parents": sorted({p for p in par.split("||") if p})}
+                    for t, l, syn, d, par, k in zip(terms["term_id"], terms["label"], terms["synonyms"],
+                                                    terms["definition"], terms["parents"], all_keep) if k}
+        semantic = SG.compile_graph(all_info, path(args.semantic_slices), path(args.semantic_top),
+                                    path(args.semantic_allowlist) if args.semantic_allowlist else None)
+        graph_nodes = set().union(*(set(v) for v in semantic["nodes"].values()))
+        keep = np.array([t in graph_nodes for t in terms["term_id"]])
+        info = {t: v for t, v in all_info.items() if t in graph_nodes}
+        retrieve_ids = set().union(*(set(v) for v in semantic["answers"].values()))
+        retrieve_keep = np.array([t in retrieve_ids for t in terms["term_id"]])
+    else:
+        keep = np.array([is_open_term(t) for t in terms["term_id"]])
+        info = {t: {"label": l, "synonyms": [s for s in syn.split("||") if s][:3], "definition": d[:220],
+                    "parents": sorted({p for p in par.split("||") if p})}
+                for t, l, syn, d, par, k in zip(terms["term_id"], terms["label"], terms["synonyms"],
+                                                terms["definition"], terms["parents"], keep) if k}
+        retrieve_keep = keep
     new_inputs = dict(inputs, terms={**inputs["terms"], **info}, open_roots=open_roots(info))
-    open_ids = terms["term_id"].to_numpy()[keep]
-    TMo = T.TM[keep]
+    if semantic:
+        new_inputs["semantic_graph"] = semantic
+    open_ids = terms["term_id"].to_numpy()[retrieve_keep]
+    TMo = T.TM[retrieve_keep]
     out, n_open5 = [], 0
     for o in pilot:
         k = (o["slot"], o["sample_id"])
@@ -567,10 +675,13 @@ def build(args):
         for r in out:
             handle.write(json.dumps(r) + "\n")
     json.dump(new_inputs, open(path(args.inputs_out), "w"))
-    F = Forest(jp.Ctx(new_inputs, SimpleNamespace(min_studies=1)), new_inputs["open_roots"])
+    F = Forest(jp.Ctx(new_inputs, SimpleNamespace(min_studies=1)), new_inputs["open_roots"], semantic=semantic)
     print(f"wrote {len(out)} samples ({n_open5} with the open_similar top 5) to {args.output}; {len(new_inputs['terms'])} "
           f"terms to {args.inputs_out}. Roots: {', '.join(F.ctx.label(r) for r in F.roots)}; open vocabulary "
           f"{len(F.open):,} terms, biome branch {len(F.branch)}")
+    if semantic:
+        for line in SG.audit(semantic):
+            print("  semantic " + line)
 
 
 # ----------------------------------------------------------------------------- score
@@ -669,13 +780,17 @@ def main(argv=None):
     b.add_argument("--open_pilot", default=None, help="jev_followups.py open --similar 5 output (for lca_open5)")
     b.add_argument("--open_responses", default=None, help="its jev_pilot.py run output")
     b.add_argument("--retrieve", type=int, default=2000, help="retrieved terms kept per sample (width limit ranking)")
+    b.add_argument("--semantic_slices", default=None,
+                   help="compile the semantic graph from this slice TSV and embed it in --inputs_out")
+    b.add_argument("--semantic_top", default=os.path.join(HERE, "semantic_top_layer.tsv"))
+    b.add_argument("--semantic_allowlist", default=os.path.join(HERE, "semantic_material_mass_nouns.review.tsv"))
     b.add_argument("--output", required=True)
     b.add_argument("--inputs_out", required=True)
     r = sub.add_parser("run")
     r.add_argument("--pilot", required=True)
     r.add_argument("--inputs", required=True)
-    r.add_argument("--tree", default="auto", help="auto (biome branch / whole open ontology), climbM (e.g. climb300) or "
-                   "curated (the --curated top layer + the ontology below its anchor terms)")
+    r.add_argument("--tree", default="auto", help="auto (biome branch / whole open ontology), climbM (e.g. climb300), "
+                   "curated (the old --curated top layer), or semantic (compiled into the inputs by build)")
     r.add_argument("--links", choices=["isa", "both"], default="isa", help="walk is_a links only, or is_a + part_of")
     r.add_argument("--curated", default=os.path.join(HERE, "curated_top_layer.tsv"))
     r.add_argument("--start", choices=["root", "lca_proto3", "lca_open5"], default="root")
@@ -690,7 +805,7 @@ def main(argv=None):
     r.add_argument("--model", default="jev-1.14.0")
     r.add_argument("--seed", type=int, default=0)
     r.add_argument("--workers", type=int, default=8)
-    r.add_argument("--api_key_path", default="~/MicrobeAtlasProject/jev_api_key")
+    r.add_argument("--api_key_path", default="~/MicrobeAtlasProject/jev_api_key_lab")
     r.add_argument("--fake", action="store_true")
     r.add_argument("--dry_run", action="store_true")
     r.add_argument("--output", required=True)
@@ -698,7 +813,8 @@ def main(argv=None):
     k = sub.add_parser("add_links")
     k.add_argument("--inputs", required=True)
     k.add_argument("--obo", nargs="+", default=["~/MicrobeAtlasProject/ontologies/envo.obo",
-                                                "~/MicrobeAtlasProject/ontologies/uberon-basic.obo"])
+                                                "~/MicrobeAtlasProject/ontologies/uberon-basic.obo",
+                                                "~/MicrobeAtlasProject/ontologies/po.obo"])
     k.add_argument("--output", default=None, help="default: update --inputs in place")
     s = sub.add_parser("score")
     s.add_argument("--pilot", required=True, help="the original pilot (the prototype's candidates)")

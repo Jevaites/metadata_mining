@@ -13,12 +13,43 @@
 #   bash experiments/run_jev_followups.sh topdown_curated  # top-down from a curated top layer
 #                                                    # (experiments/curated_top_layer.tsv), is_a vs is_a + part_of links,
 #                                                    # and the whole ontology with is_a + part_of (feature, material; ~$2)
+#   bash experiments/run_jev_followups.sh final_choice  # a final Choice over the stored walks' candidates
+#                                                    # (jev_final_choice.py): 4 arms in one request, plain state and
+#                                                    # + similar samples, both sets (~$0.8), then its score
+#   bash experiments/run_jev_followups.sh new_terms  # labels no other study used (jev_new_terms.py): a Choice over
+#                                                    # new terms only, and new terms + the final Choice's seen pick
+#                                                    # (needs final_choice first; both sets, 2 states, ~$0.9)
+#   bash experiments/run_jev_followups.sh walk_v2    # the walk with eleven switchable changes (jev_walk_v2.py,
+#                                                    # claude/jev-walk-v2-design.md), stage 1, on the unseen-label set
+#                                                    # by default: freeze the lockbox, build the set (labels used by <= 4
+#                                                    # studies held out; ~1,350 samples, 488 label-study pairs), paper
+#                                                    # summaries of its studies (gpt-5.1, ~$5-8), base, full and the 11
+#                                                    # add-one arms (~$11 of Jev), then the score
+#   LOO_MULT=2 bash experiments/run_jev_followups.sh walk_v2_loo  # stage 2: the 11 leave-one-out arms at LOO_MULT x
+#                                                    # the budget (where full@kx stops improving in the stage 1 score):
+#                                                    # ~$14 (1x), ~$28 (2x), ~$41 (3x) on the unseen-label set
+#   [LAYER_SETS="gated random"] bash experiments/run_jev_followups.sh walk_v2_layers  # before stage 1: base walk, old layer
+#                                                    # (curated trees), semantic slot graph, semantic + slot guidance
+#                                                    # (material only), compared on golds valid for their slot; per
+#                                                    # set ~$0.7 + ~$0.85 + ~$0.3 of Jev; pilots built first if missing
+#   LOCKBOX_ARM=full LOCKBOX_MULT=3 bash experiments/run_jev_followups.sh walk_v2_lockbox  # confirmation, once, at
+#                                                    # the end: base and the frozen configuration on the lockbox set
+#                                                    # (430 samples, 34 unseen-label pairs; ~$2), then its score
+#   WALK_SETS="gated random" bash experiments/run_jev_followups.sh walk_v2  # the same on the two pilots (all labels:
+#                                                    # Metalog's conventions; ~$25 stage 1, ~$28-70 stage 2). Every
+#                                                    # run skips arms whose output is complete with the same settings,
+#                                                    # and Jev answers come from the cache: nothing is paid twice.
 # The inputs in $J/followups/ were built with `jev_followups.py candidates / open` (commands in README 7d).
 # Resumable: Jev answers are cached in $J/jev_cache.jsonl and rerank_pilot.py run skips answered samples, so a rerun
-# after an interruption only sends what is missing. Jev key: ~/MicrobeAtlasProject/jev_api_key; OpenAI key:
+# after an interruption only sends what is missing. Jev key: ~/MicrobeAtlasProject/jev_api_key_lab (the lab-funded
+# key, from 2026-12; ~/MicrobeAtlasProject/jev_api_key before); OpenAI key:
 # ~/MicrobeAtlasProject/my_api_key. Estimated cost: Jev ~$3, gpt-4.1-mini ~$2.8.
 set -euo pipefail
 X=~/MicrobeAtlasProject/ontology_mapping/experiments; R=$X/rerank; J=$X/jev; F=$J/followups; O=$F/results
+SEM=$F/inputs_semantic.json  # walk v2 inputs: the semantic slot graph (semantic_slot_graph.md; chosen 2026-12-02)
+sem_inputs() {  # (no API, no embeddings) made when missing; walk_v2_layers always rebuilds it (same TSVs: same file)
+  [ -f $SEM ] || python3 experiments/jev_walk_v2.py semantic_inputs --inputs $F/inputs_gated_topdown_open.json --output $SEM
+}
 mkdir -p $O
 LM=~/MicrobeAtlasProject/metalog/clean/previous_2026-10-01/biome_label_map.tsv
 jev() { python3 experiments/jev_pilot.py run --arm flat --cache $J/jev_cache.jsonl "$@"; }
@@ -78,6 +109,130 @@ if [ "${1:-all}" = "topdown_curated" ]; then
     done
   done
   set -- topdown_curated
+fi
+
+if [ "${1:-all}" = "final_choice" ]; then
+  # 5c. a final Choice over the candidates of the stored walks (biome: biome branch; feature / material: curated, is_a):
+  # walk / walk + broader terms / walk + retrieve-then-choose top 5 / both, one request per sample; plain state, then
+  # + the 5 similar samples retrieve-then-choose saw
+  for SET in gated random; do
+    for ST in plain similar; do
+      python3 experiments/jev_final_choice.py run --pilot $F/${SET}_topdown_open.jsonl \
+        --inputs $F/inputs_${SET}_topdown_open.json $F/inputs_${SET}_open_similar.json \
+        --walk biome=$O/${SET}_td_auto_root.jsonl feature=$O/${SET}_td_curated_root.jsonl material=$O/${SET}_td_curated_root.jsonl \
+        --state $ST --similar_pilot $F/${SET}_open_similar.jsonl --api_key_path ~/MicrobeAtlasProject/jev_api_key_lab \
+        --cache $J/jev_cache.jsonl --output $O/${SET}_final_$ST.jsonl
+    done
+  done
+  set -- final_choice
+fi
+
+if [ "${1:-all}" = "new_terms" ]; then
+  # 5d. new-term candidates (walk + retrieve-then-choose top 20 + terms written in the metadata, minus every term other
+  # studies use): a Choice over them only, and one with the final Choice's seen pick added
+  for SET in gated random; do
+    for ST in plain similar; do
+      python3 experiments/jev_new_terms.py run --set $SET --state $ST --api_key_path ~/MicrobeAtlasProject/jev_api_key_lab \
+        --cache $J/jev_cache.jsonl --output $O/${SET}_new_$ST.jsonl
+    done
+  done
+  set -- new_terms
+fi
+
+# 5e. walk v2 (jev_walk_v2.py): WALK_SETS = unseen (default: the unseen-label set), and / or gated random (the pilots)
+v2_files() {  # SET -> P (its pilot) and HOLD (the held-out labels option, unseen set only)
+  if [ "$1" = unseen ]; then P=$F/unseen_walk_v2.jsonl; HOLD="--holdout $F/heldout_labels.json"
+  else P=$F/${1}_walk_v2.jsonl; HOLD=""; fi
+}
+if [ "${1:-all}" = "walk_v2" ] || [ "${1:-all}" = "walk_v2_loo" ]; then
+  SETS=${WALK_SETS:-unseen}
+  # the confirmation set, frozen before any v2 result: studies whose project group no pilot touched (kept if present)
+  [ -f $F/lockbox_studies.tsv ] || python3 experiments/jev_walk_v2.py lockbox --pilots $R/pilot.jsonl $R/pilot_k10.jsonl \
+    $R/pilot_k5anc.jsonl $J/pilot_all_k5anc.jsonl $F/gated_topdown_open.jsonl $F/random_topdown_open.jsonl \
+    --output $F/lockbox_studies.tsv
+  for SET in $SETS; do  # the inputs (no API; skipped when present)
+    if [ $SET = unseen ]; then
+      [ -f $F/unseen_walk_v2.jsonl ] || python3 experiments/jev_walk_v2.py build_unseen \
+        --inputs $F/inputs_gated_topdown_open.json --lockbox $F/lockbox_studies.tsv \
+        --output $F/unseen_walk_v2.jsonl --heldout_out $F/heldout_labels.json
+    else
+      [ -f $F/${SET}_walk_v2.jsonl ] || python3 experiments/jev_walk_v2.py build --pilot $F/${SET}_topdown_open.jsonl \
+        --inputs $F/inputs_${SET}_topdown_open.json --biome_rank $F/${SET}_biome_rank.json --output $F/${SET}_walk_v2.jsonl
+    fi
+  done
+  # sample side: one paper summary per study of the chosen sets (NCBI + OpenAI; studies already done are skipped)
+  python3 experiments/jev_papers.py fetch --pilots $(for SET in $SETS; do v2_files $SET; echo $P; done) \
+    --output $F/papers_raw.jsonl
+  python3 experiments/jev_papers.py summarize --raw $F/papers_raw.jsonl --output $F/paper_summaries.jsonl --dry_run
+  python3 experiments/jev_papers.py summarize --raw $F/papers_raw.jsonl --output $F/paper_summaries.jsonl
+  sem_inputs
+  if [ "$1" = walk_v2 ]; then  # stage 1: base, full, add-one (base first)
+    ARMS="base full +full_text +paper +full_terms +parents +part_of +average +merge +bestfirst +calibration +lookahead +shortcuts"
+    EXTRA=""
+  else  # stage 2: leave-one-out at LOO_MULT x the budget (scored at 1x .. LOO_MULT x against full at the same budgets)
+    M=${LOO_MULT:?set LOO_MULT=1, 2 or 3: the budget where full@kx stops improving in the walk_v2 score}
+    ARMS="-full_text -paper -full_terms -parents -part_of -average -merge -bestfirst -calibration -lookahead -shortcuts"
+    EXTRA="--budget_mult $M --checkpoints $(seq 1 $M)"
+  fi
+  for SET in $SETS; do
+    v2_files $SET
+    for A in $ARMS; do
+      python3 experiments/jev_walk_v2.py run --arm=$A --pilot $P $HOLD --inputs $SEM \
+        --papers $F/paper_summaries.jsonl $EXTRA --cache $J/jev_cache.jsonl --output $O/${SET}_v2_${A}.jsonl
+    done
+  done
+  set -- walk_v2
+fi
+
+if [ "${1:-all}" = "walk_v2_layers" ]; then
+  # 5e, before the expensive arms: the base walk over the old top layer (curated trees) vs the semantic slot graph
+  # (semantic_slot_graph.py), + the semantic layer with slot guidance (material only), scored on the golds valid for
+  # their slot. LAYER_SETS = unseen (default) and / or gated random (the pilots: all labels, Metalog's conventions).
+  [ -f $F/lockbox_studies.tsv ] || python3 experiments/jev_walk_v2.py lockbox --pilots $R/pilot.jsonl $R/pilot_k10.jsonl \
+    $R/pilot_k5anc.jsonl $J/pilot_all_k5anc.jsonl $F/gated_topdown_open.jsonl $F/random_topdown_open.jsonl \
+    --output $F/lockbox_studies.tsv
+  python3 experiments/jev_walk_v2.py semantic_inputs --inputs $F/inputs_gated_topdown_open.json --output $SEM
+  for SET in ${LAYER_SETS:-unseen}; do
+    if [ $SET = unseen ]; then
+      [ -f $F/unseen_walk_v2.jsonl ] || python3 experiments/jev_walk_v2.py build_unseen \
+        --inputs $F/inputs_gated_topdown_open.json --lockbox $F/lockbox_studies.tsv \
+        --output $F/unseen_walk_v2.jsonl --heldout_out $F/heldout_labels.json
+    else
+      [ -f $F/${SET}_walk_v2.jsonl ] || python3 experiments/jev_walk_v2.py build --pilot $F/${SET}_topdown_open.jsonl \
+        --inputs $F/inputs_${SET}_topdown_open.json --biome_rank $F/${SET}_biome_rank.json --output $F/${SET}_walk_v2.jsonl
+    fi
+    v2_files $SET
+    python3 experiments/jev_walk_v2.py run --arm=base --pilot $P $HOLD --inputs $F/inputs_gated_topdown_open.json \
+      --papers $F/paper_summaries.jsonl --cache $J/jev_cache.jsonl --output $O/${SET}old_v2_base.jsonl
+    python3 experiments/jev_walk_v2.py run --arm=base --pilot $P $HOLD --inputs $F/inputs_semantic.json \
+      --papers $F/paper_summaries.jsonl --cache $J/jev_cache.jsonl --output $O/${SET}sem_v2_base.jsonl
+    python3 experiments/jev_walk_v2.py run --arm=base --pilot $P $HOLD --inputs $F/inputs_semantic.json --slot_guidance \
+      --slots material --papers $F/paper_summaries.jsonl --cache $J/jev_cache.jsonl --output $O/${SET}semg_v2_base.jsonl
+    python3 experiments/jev_walk_v2.py compare_layers --pilot $P $HOLD --slot_graph $F/inputs_semantic.json \
+      --layer old=$F/inputs_gated_topdown_open.json,$O/${SET}old_v2_base.jsonl \
+              semantic=$F/inputs_semantic.json,$O/${SET}sem_v2_base.jsonl \
+              semantic_guided=$F/inputs_semantic.json,$O/${SET}semg_v2_base.jsonl --output $O/compare_layers_${SET}.json
+  done
+  exit 0
+fi
+
+if [ "${1:-all}" = "walk_v2_lockbox" ]; then
+  # 5e, confirmation: base and the configuration frozen from the development results, once, on the lockbox studies
+  A=${LOCKBOX_ARM:?set LOCKBOX_ARM to the frozen configuration (e.g. full or -calibration)}; M=${LOCKBOX_MULT:-3}
+  [ -f $F/lockbox_walk_v2.jsonl ] || python3 experiments/jev_walk_v2.py build_lockbox \
+    --inputs $F/inputs_gated_topdown_open.json --holdout $F/heldout_labels.json --output $F/lockbox_walk_v2.jsonl
+  sem_inputs
+  python3 experiments/jev_papers.py fetch --pilots $F/lockbox_walk_v2.jsonl --output $F/papers_raw.jsonl
+  python3 experiments/jev_papers.py summarize --raw $F/papers_raw.jsonl --output $F/paper_summaries.jsonl
+  for X in base $A; do
+    python3 experiments/jev_walk_v2.py run --confirm --arm=$X --pilot $F/lockbox_walk_v2.jsonl \
+      --holdout $F/heldout_labels.json --inputs $SEM --papers $F/paper_summaries.jsonl \
+      --budget_mult $M --checkpoints $(seq 1 $M) --cache $J/jev_cache.jsonl --output $O/lockbox_v2_${X}.jsonl
+  done
+  python3 experiments/jev_walk_v2.py score --pilots lockbox=$F/lockbox_walk_v2.jsonl --holdout $F/heldout_labels.json \
+    --inputs $SEM --slot_graph $SEM --responses $O/lockbox_v2_base.jsonl $O/lockbox_v2_$A.jsonl \
+    --primary_arm $A --print_subsets all "unseen labels" "seen labels" --output $O/score_walk_v2_lockbox.json
+  exit 0
 fi
 
 if [ "${1:-all}" = "all" ]; then
@@ -200,4 +355,30 @@ if [ -f $O/gated_td_auto_root.jsonl ]; then
       --responses $O/${SET}_td_*.jsonl --output $O/score_topdown_open_$SET.json --open \
       open=$F/${SET}_open.jsonl,$O/${SET}_open.jsonl open_similar=$F/${SET}_open_similar.jsonl,$O/${SET}_open_similar.jsonl
   done
+fi
+if [ -f $O/gated_final_plain.jsonl ]; then
+  for SET in gated random; do
+    echo; echo "######## 5c. Final Choice over the walk's candidates vs the walk and retrieve-then-choose ($SET samples)"
+    python3 experiments/jev_final_choice.py score --pilot $F/${SET}_topdown_open.jsonl \
+      --inputs $F/inputs_${SET}_topdown_open.json $F/inputs_${SET}_open_similar.json \
+      --responses $(ls $O/${SET}_final_*.jsonl) --output $O/score_final_$SET.json
+  done
+fi
+if [ -f $O/gated_new_plain.jsonl ]; then
+  for SET in gated random; do
+    echo; echo "######## 5d. Labels no other study used: new-term Choices vs the final Choice ($SET samples)"
+    python3 experiments/jev_new_terms.py score --set $SET --responses $(ls $O/${SET}_new_*.jsonl) --output $O/score_new_$SET.json
+  done
+fi
+if [ -f $O/unseen_v2_base.jsonl ]; then
+  echo; echo "######## 5e. Walk v2 on the unseen-label set (labels used by <= 4 studies held out; unit: label-study pair)"
+  python3 experiments/jev_walk_v2.py score --pilots unseen=$F/unseen_walk_v2.jsonl --holdout $F/heldout_labels.json \
+    --inputs $SEM --slot_graph $SEM --responses $O/unseen_v2_*.jsonl --output $O/score_walk_v2_unseen.json \
+    --print_subsets all "valid for the slot" "gold is not a curated anchor" "label used by one project group only"
+fi
+if [ -f $O/gated_v2_base.jsonl ]; then
+  echo; echo "######## 5e. Walk v2 on the pilots (all labels; both sets pooled and per set)"
+  python3 experiments/jev_walk_v2.py score --pilots gated=$F/gated_walk_v2.jsonl random=$F/random_walk_v2.jsonl \
+    --inputs $SEM --slot_graph $SEM --responses $O/gated_v2_*.jsonl $O/random_v2_*.jsonl \
+    --output $O/score_walk_v2.json
 fi
