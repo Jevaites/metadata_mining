@@ -707,7 +707,36 @@ their scores) uses the semantic layer (`$SEM` = `followups/inputs_semantic.json`
 missing) and scores with `--slot_graph`; no slot guidance. The layer comparison keeps the old layer's base runs as
 `<set>old_v2_base.jsonl`, so `<set>_v2_base.jsonl` is stage 1's (semantic) base. With the semantic inputs, the score's
 "curated anchor" subsets refer to the semantic layer's anchors.
-Tests: `tests/test_jev_walk_v2.py` (40), `tests/test_jev_papers.py` (5), `tests/test_semantic_slot_graph.py` (6).
+
+Embedding-induced DAG traversal (`jev_induced_dag.py`, 2026-12-07): for each sample and slot, take the first raw
+embedding-retrieval K results, discard terms that are not valid answers for the slot, and retain every semantic-root
+to-candidate path. This is a DAG restriction, not a tree reconstruction: every `is_a` / traversal `part_of` parent
+and virtual navigation path is preserved. The graph is constructed without the gold. In the default `retrieved`
+policy only retrieved terms can be final answers and their ancestors are navigation-only; the `closure` ablation
+also makes valid ancestors answerable. `jev_walk_v2.py run --induced_k biome=50 feature=1000 material=1000
+--induced_answers retrieved` uses it, records graph diagnostics per sample, and otherwise runs the unchanged base
+search and final Choices. `run_jev_followups.sh walk_v2_induced` compares retrieved K=1000, retrieved K=2000 and
+closure K=1000 with the stored full-graph semantic base, then `jev_induced_dag.py --score` reports label-project-pair
+macro hit@1/2/3, candidate coverage, walk exact, questions, cost, and project-group bootstrap intervals.
+
+Offline audit on the valid-slot unseen-label samples (unit = label-project pair; output
+`followups/results/induced_dag_audit_unseen.json`): biome K=50 has 1.000 retrieval recall. Feature retrieval / ancestor
+closure recall is .902 / .943 at K=1000 and .947 / .975 at K=2000; material is .929 / .978 and .956 / .981.
+At K=1000, the median retained graph is 842 nodes for feature (full 17,177) and 355 for material (full 3,060).
+K=2000 raises the offline ceiling by 4.5 feature points and 2.7 material points for about 9% more dry-run input
+tokens than K=1000. Closure's higher oracle is not automatically preferable: almost every retained valid ancestor
+becomes a possible stop, including abstract terms. The three live development variants are therefore needed to
+measure whether reduced branching and the answer policy improve final top-1 / top-3, not just gold coverage.
+
+Live retrieved-only runs (2026-12-07; pair macro, project-group bootstrap): K=1000 / K=2000 feature exact hit@1 is
+.334 / .346 versus .331 on the full graph, with K=2000 difference +.015 (95% bootstrap interval −.011, +.040);
+material is .473 / .461 versus .467, while hit@3 is .667 / .698 versus .679 (K=2000 difference +.019, interval
+−.014, +.055). Biome is unchanged within noise. K=2000 restores candidate coverage to within .006 of the full
+graph for feature and exactly matches it for material, using 0.4 / 0.5 fewer walk questions respectively. No final
+accuracy difference is statistically resolved. The two runs used $1.31 of unique Jev requests; the dry-run estimate
+was low because real probabilities kept more frontier branches active. The closure K=1000 run remains pending.
+Tests: `tests/test_jev_walk_v2.py`, `tests/test_jev_induced_dag.py` (7), `tests/test_jev_papers.py`, and
+`tests/test_semantic_slot_graph.py`.
 
 MIxS / ENVO guidance used for the slots: env_local_scale = ENVO terms of smaller grain than the biome, or for host
 samples anatomical terms (UBERON, PO); env_medium = ENVO environmental material, or for host samples anatomical terms

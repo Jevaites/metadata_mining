@@ -100,6 +100,7 @@ import jev_final_choice as C  # noqa: E402
 import jev_open_topdown as T  # noqa: E402
 import jev_pilot as jp  # noqa: E402
 import jev_questions as W  # noqa: E402
+import jev_induced_dag as ID  # noqa: E402
 from rerank_prompt import count_tokens  # noqa: E402
 
 TREES = {"biome": "auto", "feature": "curated", "material": "curated"}
@@ -421,6 +422,12 @@ def checkpoints(args, slot, cfg):
 async def ask(client, o, F, args, cfg):
     tr = F.tree(tree_name(F, o["slot"]), o["slot"], o["study"])
     gold, ctx = o["gold"], F.ctx
+    full_answers = tr["answers"]
+    induced = None
+    if getattr(args, "induced", None) and o["slot"] in args.induced:
+        tr, induced = ID.induce(F, tr, o.get("retrieved"), args.induced[o["slot"]], args.induced_answers)
+        induced["gold_retrieved"] = gold in induced.pop("seeds")
+        induced["gold_in_closure"] = gold in tr["nodes"] and gold in full_answers
     state = walk_state(o, cfg)
     st_tok = count_tokens(json.dumps(state))
     S = Search(cfg, args.alpha)
@@ -601,6 +608,8 @@ async def ask(client, o, F, args, cfg):
            "model": model, "tree": tr["name"], "gold_in_tree": gold in tr["answers"], **top, "trace": trace,
            "calib_shown": n_cal, "shortcuts_shown": n_short, "requests": n_req, "usage": {"in": tokens, "out": 0},
            "has_paper": bool(o.get("paper")), "text_chars": [len(o["text"]), len(o.get("text_full") or o["text"])]}
+    if induced is not None:
+        rec["induced"] = induced
     if len(cps) > 1:
         rec["checkpoints"] = {name: snaps[name] for name, _ in cps}
     # ------------------------------------------------------------------ the final Choice (picking)
@@ -694,7 +703,8 @@ def apply_holdout(inputs, holdout):
     return dict(inputs, slots=slots)
 
 
-CODE = ("jev_walk_v2.py", "jev_questions.py", "jev_open_topdown.py", "jev_pilot.py", "jev_final_choice.py")
+CODE = ("jev_walk_v2.py", "jev_induced_dag.py", "jev_questions.py", "jev_open_topdown.py", "jev_pilot.py",
+        "jev_final_choice.py")
 _MD5 = {}
 
 
@@ -713,7 +723,7 @@ def settings(args):
     the request cache replays whatever did not change)."""
     out = {k: getattr(args, k, None) for k in ("budget_mult", "checkpoints", "budget_override", "expand", "alpha",
                                                "calib", "shortcuts", "beam", "finalists", "max_cands", "final",
-                                               "final_plain", "model", "seed")}
+                                               "final_plain", "model", "seed", "induced_k", "induced_answers")}
     if getattr(args, "slot_guidance", False):  # only when on: earlier outputs keep their fingerprints
         out["slot_guidance"] = True
     out["md5"] = {k: md5_of(getattr(args, k, None)) for k in ("pilot", "inputs", "holdout", "papers", "curated",
@@ -739,6 +749,7 @@ def already_done(args, cfg, pilot):
 def run(args):
     cfg = arm_config(args.arm)
     args.budget = {**BUDGET, **{k: int(v) for k, v in (x.split("=") for x in (args.budget_override or []))}}
+    args.induced = ID.parse_k(args.induced_k)
     pilot = [o for o in jp.read_jsonl(args.pilot) if o["slot"] in args.slots]
     if getattr(args, "slot_guidance", False):  # the slot's labelling convention in every question (jev_questions)
         pilot = [dict(o, slot_guidance=True) for o in pilot]
@@ -784,6 +795,9 @@ def run(args):
     print(f"walk v2 {args.arm} ({', '.join(k for k, v in cfg.items() if v) or 'all off'}): {len(records)} / "
           f"{len(pilot)} samples in {time.time() - t0:.0f}s, {sum(r['questions'] for r in records):,} walk questions, "
           f"{sum(r['requests'] for r in records):,} requests, {n_in:,} input tokens = ${n_in / 1e6 * jp.PRICE_IN:.2f}")
+    if args.induced:
+        print("  induced DAG: " + ", ".join(f"{s} K={k}" for s, k in args.induced.items())
+              + f", answers={args.induced_answers}")
     gold = {(o["slot"], o["sample_id"]): o["gold"] for o in pilot}
     for slot in args.slots:
         rs = [r for r in records if r["slot"] == slot]
@@ -1902,6 +1916,11 @@ def main(argv=None):
     r.add_argument("--shortcuts", type=int, default=3, help="shortcuts: deeper options per question")
     r.add_argument("--finalists", type=int, default=3)
     r.add_argument("--max_cands", type=int, default=30)
+    r.add_argument("--induced_k", nargs="*", default=None,
+                   help="restrict each sample to the DAG induced by its first K raw retrieval results; use one K for "
+                        "all slots or slot=K values, e.g. biome=50 feature=1000 material=1000")
+    r.add_argument("--induced_answers", choices=ID.ANSWER_MODES, default="retrieved",
+                   help="induced DAG stopping points: retrieved seeds only, or every valid answer in their ancestor closure")
     r.add_argument("--no_final", dest="final", action="store_false", help="skip the final Choices")
     r.add_argument("--no_final_plain", dest="final_plain", action="store_false",
                    help="skip the second final Choice (without the similar samples)")

@@ -34,6 +34,9 @@
 #                                                    # set ~$0.7 + ~$0.85 + ~$0.3 of Jev; pilots built first if missing
 #   [FINAL_SETS="unseen"] bash experiments/run_jev_followups.sh walk_v2_finals  # step 2: final Choices only over the
 #                                                    # stored base walks: w30 / w10 / rrf10 / rrf20 x 3 orders (~$4)
+#   bash experiments/run_jev_followups.sh walk_v2_induced  # embedding-induced DAG traversal on unseen labels:
+#                                                    # K=1000 / 2000 retrieved-only and K=1000 closure-answer graphs,
+#                                                    # then pair-macro scoring against the full semantic graph (~$2.0)
 #   LOCKBOX_ARM=full LOCKBOX_MULT=3 bash experiments/run_jev_followups.sh walk_v2_lockbox  # confirmation, once, at
 #                                                    # the end: base and the frozen configuration on the lockbox set
 #                                                    # (430 samples, 34 unseen-label pairs; ~$2), then its score
@@ -231,6 +234,35 @@ if [ "${1:-all}" = "walk_v2_finals" ]; then
       --cache $J/jev_cache.jsonl --output $O/${SET}_finals.jsonl
   done
   python3 experiments/jev_conformal.py --finals --sets ${FINAL_SETS:-unseen gated random}
+  exit 0
+fi
+
+if [ "${1:-all}" = "walk_v2_induced" ]; then
+  # The raw retrieval K is applied before slot filtering. Biome has only 127 valid answers, so K=50 is sufficient.
+  # These are development runs, never the frozen lockbox. Override with INDUCED_VARIANTS if only one is wanted.
+  # Keep this experiment's cache separate: the historical shared cache is several GB and slow to load.
+  ICACHE=${INDUCED_CACHE:-$J/jev_cache_induced_dag.jsonl}
+  sem_inputs
+  for SET in ${INDUCED_SETS:-unseen}; do
+    v2_files $SET
+    [ -f $O/${SET}sem_v2_base.jsonl ] || { echo "missing $O/${SET}sem_v2_base.jsonl: run walk_v2_layers first"; exit 1; }
+    RESP=""
+    for SPEC in ${INDUCED_VARIANTS:-retrieved1000 retrieved2000 closure1000}; do
+      case $SPEC in
+        retrieved1000) MODE=retrieved; K="biome=50 feature=1000 material=1000" ;;
+        retrieved2000) MODE=retrieved; K="biome=50 feature=2000 material=2000" ;;
+        closure1000)   MODE=closure;   K="biome=50 feature=1000 material=1000" ;;
+        *) echo "unknown induced variant $SPEC"; exit 1 ;;
+      esac
+      OUT=$O/${SET}_v2_induced_${SPEC}.jsonl
+      python3 experiments/jev_walk_v2.py run --arm=base --pilot $P $HOLD --inputs $SEM \
+        --induced_k $K --induced_answers $MODE --cache $ICACHE --output $OUT
+      RESP="$RESP $SPEC=$OUT"
+    done
+    python3 experiments/jev_induced_dag.py --score --pilot $P --inputs $SEM \
+      --baseline $O/${SET}sem_v2_base.jsonl --responses $RESP \
+      --output $O/induced_dag_score_${SET}.json
+  done
   exit 0
 fi
 
