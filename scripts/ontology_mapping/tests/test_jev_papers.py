@@ -3,6 +3,8 @@ Tests for experiments/jev_papers.py (per-study paper summaries). No network: NCB
 """
 import gzip
 import json
+
+import pytest
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -70,3 +72,32 @@ def test_summarize_dry_run_sends_nothing(tmp_path, capsys):
     P.summarize(SimpleNamespace(raw=str(raw), output=str(tmp_path / "s.jsonl"), limit=0, model="gpt-5.1",
                                 dry_run=True, api_key_path="-", workers=1, reasoning_effort="low"))
     assert "1 to send" in capsys.readouterr().out and not (tmp_path / "s.jsonl").exists()
+
+
+def test_idconv_keeps_ids_as_strings(monkeypatch):
+    # the newer PMC endpoint returns PMIDs as numbers; joined into the next query and compared with Metalog's PMIDs
+    monkeypatch.setattr(P, "get", lambda url, tries=4: json.dumps({"records": [{"pmid": 31000001, "pmcid": "PMC1",
+                                                                                "doi": "10.1/x"}]}))
+    assert P.idconv(["10.1/x"]) == [{"pmid": "31000001", "pmcid": "PMC1", "doi": "10.1/x"}]
+    calls = []
+    monkeypatch.setattr(P, "bioc_text", lambda pid: calls.append(pid) or "TITLE\n\nABSTRACT\nx\n\nMETHODS\ny")
+    r = P.fetch_study("S", {"pmid": [], "doi": ["10.1/x"]})
+    assert r["papers"][0]["pmid"] == "31000001" and r["papers"][0]["source"] == "fulltext" and calls == ["PMC1"]
+
+
+def test_fetch_fails_loudly_when_studies_fail(tmp_path, monkeypatch):
+    pilot = tmp_path / "p.jsonl"
+    pilot.write_text("\n".join(json.dumps({"study": s}) for s in ("A", "B")))
+    monkeypatch.setattr(P, "study_papers", lambda d: {"A": {"pmid": ["1"], "doi": []}, "B": {"pmid": ["2"], "doi": []}})
+    monkeypatch.setattr(P, "get", lambda url, tries=4: "{}")  # NCBI reachable
+
+    def boom(study, refs):
+        if study == "B":
+            raise TypeError("sequence item 1: expected str instance, int found")
+        return {"study": study, "refs": refs, "papers": [{"pmid": "1", "pmcid": "PMC1", "doi": None,
+                                                          "source": "fulltext", "text": "x"}]}
+    monkeypatch.setattr(P, "fetch_study", boom)
+    a = SimpleNamespace(pilots=[str(pilot)], metalog_dir="x", workers=1, limit=0, output=str(tmp_path / "raw.jsonl"))
+    with pytest.raises(SystemExit):
+        P.fetch(a)
+    assert [json.loads(l)["study"] for l in open(tmp_path / "raw.jsonl")] == ["A"]  # the good study is kept

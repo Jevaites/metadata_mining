@@ -686,3 +686,82 @@ def test_slot_guidance_is_stated_and_referred_to_for_material_only():
     assert "`" not in W.which_branch("feature", "lake", guided=True) and "`" not in W.which_term("material")
     o = dict(rec(), slot="material", slot_guidance=True)
     assert W.GUIDANCE_FIELD in V.walk_state(o, V.arm_config("base"))
+
+
+def test_a_run_with_failed_samples_exits_non_zero(monkeypatch):
+    monkeypatch.setattr(V, "run", lambda args: ([{"sample_id": "S1"}], ["S2: TimeoutError"]))
+    with pytest.raises(SystemExit):
+        V.run_cli(SimpleNamespace(arm="full"))
+    monkeypatch.setattr(V, "run", lambda args: ([{"sample_id": "S1"}], []))
+    V.run_cli(SimpleNamespace(arm="full"))  # no failure: returns normally
+
+
+class _TooLongForJev(Scripted):
+    """Refuses a request as Jev does when it is longer than its context: here any request with more than `max_q`
+    questions, or (always_long) any request at all."""
+
+    def __init__(self, max_q=1, always_long=False, **kw):
+        super().__init__(**kw)
+        self.max_q, self.always_long, self.refused = max_q, always_long, 0
+
+    async def system_one(self, state, questions, **kw):
+        if self.always_long or len(questions) > self.max_q:
+            self.refused += 1
+            raise RuntimeError('400 {"detail":{"error_type":"max_tokens_exceeded"}}')
+        return await super().system_one(state, questions, **kw)
+
+
+def test_a_request_jev_finds_too_long_is_split_and_gives_the_same_walk():
+    w = {"water": 0.6, "lake water": 0.9}
+    ref, _ = walk("+bestfirst", w)  # the toy's best-first walk sends one request with two questions
+    client = _TooLongForJev(max_q=1, weights=w)
+    r = run(V.ask(client, rec(), forest(), wargs("+bestfirst"), V.arm_config("+bestfirst")))
+    assert client.refused > 0 and all(len(q) == 1 for _, q in client.requests)
+    assert r["walk_pick"] == ref["walk_pick"] and r["terminals"] == ref["terminals"]
+
+
+def test_a_question_that_never_fits_fails_the_sample():
+    with pytest.raises(V.TooLong):
+        run(V.ask(_TooLongForJev(always_long=True), rec(), forest(), wargs("base"), V.arm_config("base")))
+
+
+def test_a_question_jev_finds_too_long_is_split_into_chunks(monkeypatch):
+    """Jev refuses every Choice with more than 2 options: the node's question is re-planned with a smaller budget
+    (chunks), the finalists' question (3 options) is refused too, and the node keeps its chunks' answers."""
+    from rerank_prompt import count_tokens
+
+    class Narrow(_TooLongForJev):
+        async def system_one(self, state, questions, **kw):
+            if any(q["type"] == "choice" and len(q["criteria"]) > 2 for q in questions.values()):
+                self.refused += 1
+                raise RuntimeError("max_tokens_exceeded")
+            return await Scripted.system_one(self, state, questions, **kw)
+    w = {"water": 0.6, "soil": 0.5, "lake water": 0.9}
+    ref, _ = walk("base", w)
+    F, o = forest(), rec()
+    tr = F.tree("auto", "material", o["study"])
+    st = count_tokens(json.dumps(V.walk_state(o, V.arm_config("base"))))
+    _, ch = V.plan_node(F, jp.ROOT, tr, o, V.arm_config("base"), st, (0, "x"))
+    monkeypatch.setattr(T, "Q_BUDGET", int((st + count_tokens(json.dumps(ch[0][0]))) * 1.2))  # one shrink: chunks
+    client = Narrow(weights=w)
+    r = run(V.ask(client, o, F, wargs("base"), V.arm_config("base")))
+    assert client.refused > 0
+    assert all(len(q["criteria"]) <= 2 for _, qq in client.requests for q in qq.values())
+    assert r["walk_pick"] == ref["walk_pick"]
+
+
+def test_the_paper_subset_comes_from_the_arms_that_used_papers(tmp_path):
+    """base never carries papers: a sample is "with a paper" when any arm (here full) had one for it."""
+    _unseen_fixture(tmp_path)
+    full = (tmp_path / "unseen_v2_full.jsonl").read_text().splitlines()
+    full = [json.dumps(dict(json.loads(l), has_paper=(i < 2))) for i, l in enumerate(full)]
+    (tmp_path / "unseen_v2_full.jsonl").write_text("\n".join(full))
+    a = SimpleNamespace(pilots=[f"unseen={tmp_path / 'pilot.jsonl'}"], inputs=str(tmp_path / "inputs.json"),
+                        responses=[str(tmp_path / f"unseen_v2_{x}.jsonl") for x in ("base", "full")],
+                        curated=str(Path(V.HERE) / "curated_top_layer.tsv"), taus=[0.0], print_subsets=["all"],
+                        effect_metrics=["walk exact"], reps=20, acceptable_dir=None, envo_obo=None,
+                        output=str(tmp_path / "s.json"), holdout=str(tmp_path / "held.json"), unit="sample",
+                        lockbox="", project_groups=None, primary_arm="full")
+    V.score(a)
+    res = json.loads((tmp_path / "s.json").read_text())["material"]["unseen"]
+    assert res["with a paper"]["n"] == 2 and res["without a paper"]["n"] == 3

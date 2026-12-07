@@ -30,6 +30,7 @@ import gzip
 import json
 import os
 import re
+import ssl
 import sys
 import threading
 import time
@@ -99,6 +100,20 @@ def study_papers(metalog_dir):
 # ----------------------------------------------------------------------------- NCBI
 _LAST = [0.0]
 _LOCK = threading.Lock()
+# Certificates. A network that inspects HTTPS (a university or company proxy, security software) signs with its own
+# root, which macOS trusts (curl works) but Python's bundles do not ("self-signed certificate in certificate chain").
+# truststore makes Python use the operating system's trust store, for urllib here and for the OpenAI client (httpx)
+# in `summarize`; without it, certifi's bundle (enough when only the python.org Python's certificates are missing).
+try:
+    import truststore
+    truststore.inject_into_ssl()
+    _SSL = None
+except ImportError:
+    try:
+        import certifi
+        _SSL = ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        _SSL = None
 
 
 def get(url, tries=4):
@@ -111,15 +126,17 @@ def get(url, tries=4):
             _LAST[0] = time.time()
         try:
             req = urllib.request.Request(url, headers={"User-Agent": TOOL})
-            with urllib.request.urlopen(req, timeout=60) as r:
+            with urllib.request.urlopen(req, timeout=60, context=_SSL) as r:
                 return r.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as e:
             if e.code in (400, 404):
                 return None
+            last = e
             time.sleep(2 * (i + 1))
-        except Exception:
+        except Exception as e:
+            last = e
             time.sleep(2 * (i + 1))
-    raise RuntimeError(f"GET failed {tries}x: {url}")
+    raise RuntimeError(f"GET failed {tries}x ({type(last).__name__}: {str(last)[:120]}): {url}")
 
 
 def idconv(ids):
@@ -133,7 +150,10 @@ def idconv(ids):
             t = None
         if t:
             try:
-                return [{k: r.get(k) for k in ("pmid", "pmcid", "doi")} for r in json.loads(t).get("records", [])]
+                # the newer endpoint returns PMIDs as numbers: keep every ID a string (they are joined and compared
+                # with Metalog's string PMIDs)
+                return [{k: (str(r[k]) if r.get(k) is not None else None) for k in ("pmid", "pmcid", "doi")}
+                        for r in json.loads(t).get("records", [])]
             except ValueError:
                 pass
     return []
@@ -182,12 +202,13 @@ def pubmed_abstract(pmid):
 
 def fetch_study(study, refs):
     """-> {study, papers: [{pmid, pmcid, doi, source: fulltext / abstract / none, text}]}."""
-    pmids = list(refs["pmid"])
+    pmids = [str(p) for p in refs["pmid"]]
     for doi in refs["doi"]:
         if len(pmids) >= MAX_PAPERS:
             break
         conv = idconv([doi])
         p = (conv[0].get("pmid") if conv else None) or doi_to_pmid(doi)
+        p = str(p) if p else None
         if p and p not in pmids:
             pmids.append(p)
     papers = []
@@ -236,25 +257,44 @@ def fetch(args):
           f" with a PMID / DOI in Metalog; {len(done)} already fetched, {len(todo)} to fetch")
     if args.limit:
         todo = todo[:args.limit]
-    lock, errors = threading.Lock(), []
+    lock, errors, n_done = threading.Lock(), [], [0]
     os.makedirs(os.path.dirname(path(args.output)) or ".", exist_ok=True)
+    # one quick call first: a network or certificate problem shows at once instead of after every study has failed
+    probe = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/einfo.fcgi?retmode=json"
+    try:
+        get(probe, tries=1)
+    except RuntimeError as e:
+        raise SystemExit(f"NCBI is not reachable from this Python ({e}). For a certificate error: pip install "
+                         f"truststore (Python then trusts what the operating system trusts), then rerun.")
 
     def one(s):
         try:
             r = fetch_study(s, refs[s])
         except Exception as e:
-            errors.append(f"{s}: {type(e).__name__}: {str(e)[:150]}")
+            with lock:
+                errors.append(f"{s}: {type(e).__name__}: {str(e)[:200]}")
+                if len(errors) == 1:
+                    print(f"  first failure: {errors[0]}", flush=True)
             return
         with lock, open(path(args.output), "a") as handle:
             handle.write(json.dumps(r) + "\n")
+            n_done[0] += 1
+            if n_done[0] % 10 == 0 or n_done[0] == len(todo):
+                print(f"  {n_done[0]} / {len(todo)} studies fetched", flush=True)
     with cf.ThreadPoolExecutor(args.workers) as ex:
         list(ex.map(one, todo))
     allr = read_done(args.output)
     src = [p["source"] for r in allr.values() for p in r["papers"]]
     print(f"{len(allr)} studies in {args.output}: papers full text {src.count('fulltext')}, abstract only "
-          f"{src.count('abstract')}, nothing {src.count('none')}")
+          f"{src.count('abstract')}, nothing {src.count('none')}; {sum(not r['papers'] for r in allr.values())} "
+          f"studies without a paper")
+    # fail (non-zero exit) rather than let the walk run on incomplete papers: run_jev_followups.sh stops on it
     if errors:
-        print(f"{len(errors)} studies failed (rerun to retry), e.g. {errors[0]}")
+        raise SystemExit(f"{len(errors)} studies failed (rerun to retry; fetched studies are kept), e.g. {errors[0]}")
+    if len(src) >= 20 and src.count("fulltext") == 0:
+        raise SystemExit("no paper came with its PMC full text: the PMC ID lookup is likely failing (check idconv)")
+    if len(allr) >= 10 and sum(not r["papers"] for r in allr.values()) > len(allr) / 2:
+        raise SystemExit("most studies have no paper: the PMID / DOI lookup is likely failing")
 
 
 # ----------------------------------------------------------------------------- summarise
@@ -316,7 +356,7 @@ def summarize(args):
     print(f"{len(allr)} summaries in {args.output} ({tin:,} in / {tout:,} out tokens = "
           f"${tin / 1e6 * pin + tout / 1e6 * pout:.2f} in all)")
     if errors:
-        print(f"{len(errors)} studies failed (rerun to retry), e.g. {errors[0]}")
+        raise SystemExit(f"{len(errors)} studies failed (rerun to retry; finished summaries are kept), e.g. {errors[0]}")
 
 
 def main(argv=None):

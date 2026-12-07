@@ -382,13 +382,14 @@ def fit_options(F, node, tr, o, state_tokens, seed):
         n = max(2, int(n * 0.85))
 
 
-def chunk_questions(F, node, tr, o, state_tokens, seed):
+def chunk_questions(F, node, tr, o, state_tokens, seed, budget=None):
     """The node's question, or, when it does not fit one Choice (> MAX_OPTIONS options or > Q_BUDGET tokens with the
     state), its children split into the fewest balanced chunks that each fit (seeded random assignment); 'X itself'
     then waits for the final round. -> (options, [(question, indices of its options)])."""
+    budget = budget or Q_BUDGET
     opts = child_options(F, node, tr, o)
     q = question(o, node, F, opts, jp.orders(len(opts), 1, seed)[0])
-    if len(opts) <= jp.MAX_OPTIONS and state_tokens + count_tokens(json.dumps(q)) <= Q_BUDGET:
+    if len(opts) <= jp.MAX_OPTIONS and state_tokens + count_tokens(json.dumps(q)) <= budget:
         return opts, [(q, list(range(len(opts))))]
     kids = [i for i, x in enumerate(opts) if x[1] is not None]
     rng = np.random.default_rng(jp.stable_seed(*seed, "chunks"))
@@ -398,7 +399,7 @@ def chunk_questions(F, node, tr, o, state_tokens, seed):
         parts = [sorted(kids[j::n]) for j in range(n)]
         qs = [question(o, node, F, [opts[i] for i in part], jp.orders(len(part), 1, seed + (f"chunk{j}",))[0])
               for j, part in enumerate(parts)]
-        if all(len(part) <= jp.MAX_OPTIONS and state_tokens + count_tokens(json.dumps(q)) <= Q_BUDGET
+        if all(len(part) <= jp.MAX_OPTIONS and state_tokens + count_tokens(json.dumps(q)) <= budget
                for part, q in zip(parts, qs)) or n >= len(kids) // 2:
             return opts, list(zip(qs, parts))
         n += 1

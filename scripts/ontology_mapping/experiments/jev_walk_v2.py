@@ -84,6 +84,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import sys
 import time
 from collections import deque
@@ -246,18 +247,20 @@ def question(o, node, F, opts, order, mixed):
     return jp.choice_question(instr, [x[0] for x in opts], [x[2] for x in opts], order)
 
 
-def plan_node(F, node, tr, o, cfg, st_tok, seed, calib_ids=(), short_ids=()):
+def plan_node(F, node, tr, o, cfg, st_tok, seed, calib_ids=(), short_ids=(), budget=None):
     """The node's question(s): jev_open_topdown.chunk_questions with the arm's options; calibration and shortcut
-    options are added to every chunk. -> (options, [(question, indices of its options)])."""
+    options are added to every chunk. budget: tokens per question (default T.Q_BUDGET; smaller after Jev refused a
+    question as too long). -> (options, [(question, indices of its options)])."""
+    budget = budget or T.Q_BUDGET
     if not calib_ids and not short_ids and not any(cfg[k] for k in DESCRIBED):
-        return T.chunk_questions(F, node, tr, o, st_tok, seed)
+        return T.chunk_questions(F, node, tr, o, st_tok, seed, budget)
     opts = node_options(F, node, tr, o, cfg)
     taken = {x[0] for x in opts}
     extra = shortcut_options(F, short_ids, node, tr, o, cfg, taken) + calib_options(F, calib_ids, node, tr, o, cfg, taken)
     allo = opts + extra
     mixed = bool(calib_ids)
     q = question(o, node, F, allo, jp.orders(len(allo), 1, seed)[0], mixed)
-    if len(allo) <= jp.MAX_OPTIONS and st_tok + count_tokens(json.dumps(q)) <= T.Q_BUDGET:
+    if len(allo) <= jp.MAX_OPTIONS and st_tok + count_tokens(json.dumps(q)) <= budget:
         return allo, [(q, list(range(len(allo))))]
     kids = [i for i, x in enumerate(opts) if x[1] is not None]
     extra_idx = list(range(len(opts), len(allo)))
@@ -268,10 +271,22 @@ def plan_node(F, node, tr, o, cfg, st_tok, seed, calib_ids=(), short_ids=()):
         parts = [sorted(kids[j::n]) + extra_idx for j in range(n)]
         qs = [question(o, node, F, [allo[i] for i in part], jp.orders(len(part), 1, seed + (f"chunk{j}",))[0], mixed)
               for j, part in enumerate(parts)]
-        if all(len(part) <= jp.MAX_OPTIONS and st_tok + count_tokens(json.dumps(q)) <= T.Q_BUDGET
+        if all(len(part) <= jp.MAX_OPTIONS and st_tok + count_tokens(json.dumps(q)) <= budget
                for part, q in zip(parts, qs)) or n >= len(kids) // 2:
             return allo, list(zip(qs, parts))
         n += 1
+
+
+class TooLong(Exception):
+    """Jev refused one question as longer than its context (max_tokens_exceeded): our o200k count is an estimate."""
+
+    def __init__(self, key):
+        super().__init__(key)
+        self.key = key
+
+
+def too_long(e):
+    return "max_tokens_exceeded" in str(e)
 
 
 # ----------------------------------------------------------------------------- the search state
@@ -419,16 +434,31 @@ async def ask(client, o, F, args, cfg):
     n_cal = n_short = 0
     snaps = {}
 
+    async def send_group(g):
+        """One request; when Jev finds it too long (its token count runs above our o200k estimate), the questions are
+        split into two requests, down to one question per request (TooLong: the question itself must shrink). Requests
+        that fit are unchanged, so every earlier answer still replays from the cache."""
+        try:
+            return [await client.system_one(state, g)]
+        except Exception as e:
+            if not too_long(e):
+                raise
+            keys = list(g)
+            if len(keys) == 1:
+                raise TooLong(keys[0]) from e
+            h = len(keys) // 2
+            return (await send_group({k: g[k] for k in keys[:h]})) + (await send_group({k: g[k] for k in keys[h:]}))
+
     async def send(questions):
         nonlocal tokens, model, n_q, n_req
         groups = T.split_requests(questions, st_tok)
-        rs = await asyncio.gather(*(client.system_one(state, g) for g in groups))
+        rs = [r for part in await asyncio.gather(*(send_group(g) for g in groups)) for r in part]
         out = {}
         for r in rs:
             out.update(r.answers)
             tokens += jp.usage_in(r)
             model = r.model
-        n_q, n_req = n_q + len(questions), n_req + len(groups)
+        n_q, n_req = n_q + len(questions), n_req + len(rs)
         return out
 
     def snapshot():
@@ -458,24 +488,37 @@ async def ask(client, o, F, args, cfg):
         nodes = sorted({e.node for e in todo})
         if not nodes:
             break
-        plans, qs, finals, probs = {}, {}, {}, {}
+        finals, probs = {}, {}
         ask_nodes = [n for n in nodes if not (cfg["merge"] and n in S.answers)]
         excl = {e.node for e in todo}
-        for i, n in enumerate(nodes):
-            if n not in ask_nodes:
-                continue
-            seed = (args.seed, o["slot"], o["sample_id"], n)
-            cal = S.best_others(n, F, tr, K, excl)
-            short = shortcut_ids(F, n, tr, o, NS)
-            n_cal, n_short = n_cal + len(cal), n_short + len(short)
-            plans[n] = plan_node(F, n, tr, o, cfg, st_tok, seed, cal, short)
-            chunks = plans[n][1]
-            if len(chunks) == 1:
-                qs[f"n{i}"] = (chunks[0][0], count_tokens(json.dumps(chunks[0][0])))
-            else:
-                for j, (q, _) in enumerate(chunks):
-                    qs[f"n{i}c{j}"] = (q, count_tokens(json.dumps(q)))
-        answers = await send(qs) if qs else {}
+        cal_short = {}
+        for n in ask_nodes:
+            cal_short[n] = (S.best_others(n, F, tr, K, excl), shortcut_ids(F, n, tr, o, NS))
+            n_cal, n_short = n_cal + len(cal_short[n][0]), n_short + len(cal_short[n][1])
+        shrink = {}  # node -> factor on the question budget, after Jev refused one of its questions as too long
+        while True:
+            plans, qs = {}, {}
+            for i, n in enumerate(nodes):
+                if n not in ask_nodes:
+                    continue
+                seed = (args.seed, o["slot"], o["sample_id"], n)
+                cal, short = cal_short[n]
+                plans[n] = plan_node(F, n, tr, o, cfg, st_tok, seed, cal, short,
+                                     budget=int(T.Q_BUDGET * shrink[n]) if n in shrink else None)
+                chunks = plans[n][1]
+                if len(chunks) == 1:
+                    qs[f"n{i}"] = (chunks[0][0], count_tokens(json.dumps(chunks[0][0])))
+                else:
+                    for j, (q, _) in enumerate(chunks):
+                        qs[f"n{i}c{j}"] = (q, count_tokens(json.dumps(q)))
+            try:
+                answers = await send(qs) if qs else {}
+                break
+            except TooLong as e:
+                n = nodes[int(re.match(r"n(\d+)", e.key)[1])]
+                shrink[n] = shrink.get(n, 1.0) * 0.75
+                if shrink[n] < 0.2:
+                    raise
         final_qs = {}
         for i, n in enumerate(nodes):
             if n not in plans:
@@ -495,14 +538,24 @@ async def ask(client, o, F, args, cfg):
                 q = question(o, n, F, [o_n[k] for k in fin],
                              jp.orders(len(fin), 1, (args.seed, o["slot"], o["sample_id"], n, "final"))[0], mixed)
                 final_qs[f"n{i}f"] = (q, count_tokens(json.dumps(q)))
-        if final_qs:
-            answers.update(await send(final_qs))
+        while final_qs:
+            try:
+                answers.update(await send(final_qs))
+                break
+            except TooLong as e:  # the finalists' question does not fit: that node keeps its chunks' answers
+                final_qs.pop(e.key)
+                del finals[nodes[int(re.match(r"n(\d+)", e.key)[1])]]
         for i, n in enumerate(nodes):
             if n not in plans:
                 plans[n], probs[n] = S.answers[n]
                 continue
             names = [x[0] for x in plans[n][0]]
-            if n in finals:
+            if n not in finals and len(plans[n][1]) > 1:  # chunked, without a finalists' answer: chunk answers
+                full = np.zeros(len(names))
+                for j, (_, idx) in enumerate(plans[n][1]):
+                    full[idx] += jp.mean_probs(answers, [f"n{i}c{j}"], [names[k] for k in idx])
+                probs[n] = full / max(full.sum(), 1e-9)
+            elif n in finals:
                 full = np.zeros(len(names))
                 full[finals[n]] = jp.mean_probs(answers, [f"n{i}f"], [names[k] for k in finals[n]])
                 probs[n] = full
@@ -754,6 +807,15 @@ def run(args):
     if errors:
         print(f"{len(errors)} samples failed (rerun the same command: answered requests come from the cache), e.g. {errors[0]}")
     return records, errors
+
+
+def run_cli(args):
+    """`run` from the command line: a non-zero exit when any sample failed (the output keeps the finished samples and
+    a rerun asks only the failed ones), so run_jev_followups.sh stops instead of going on to the next arm."""
+    records, errors = run(args)
+    if errors:
+        raise SystemExit(f"walk v2 {args.arm}: {len(errors)} samples failed; rerun the same command (answered "
+                         f"requests come from the cache)")
 
 
 class _NoCalls:
@@ -1238,13 +1300,16 @@ def score(args):
             gold = [o["gold"] for o in P]
             studies = np.array([group.get(o["study"], o["study"]) for o in P])  # clusters: project groups
             unseen = np.array([o["gold"] not in ctx.vocab(slot, g)[0] for o, g in zip(P, studies)])
-            paper = np.array([bool(runs[main_arms[0]][k].get("has_paper")) for k in ks])
+            # a sample "has a paper" when its study has a summary: read from any arm that used papers (base never
+            # does, so its records always say False)
+            paper = np.array([any(runs[a][k].get("has_paper") for a in main_arms if k in runs[a]) for k in ks])
             dag = np.array([g in multi or bool(set(ctx.anc.get(g, ())) & multi) for g in gold])
             deep = np.array([depth.get(g, -1) >= 4 for g in gold])
             n_st = np.array([len(dev_raw["slots"][slot].get(g, {})) for g in gold])
             anchor = np.array([g in anchors.get(slot, set()) for g in gold])
             subsets = [("all", np.ones(len(ks), bool)), ("unseen labels", unseen), ("seen labels", ~unseen),
-                       ("with a paper", paper), ("gold under a multi-parent term", dag), ("gold 4+ questions deep", deep)]
+                       ("with a paper", paper), ("without a paper", ~paper), ("gold under a multi-parent term", dag),
+                       ("gold 4+ questions deep", deep)]
             if valid_for is not None:  # the gold is a valid answer for the slot (semantic slot graph)
                 ok = np.array([g in valid_for[slot] for g in gold])
                 subsets += [("valid for the slot", ok), ("not valid for the slot", ~ok),
@@ -1786,7 +1851,7 @@ def main(argv=None):
     k.add_argument("--project_groups", default="~/MicrobeAtlasProject/metalog/clean/project_groups.tsv")
     k.add_argument("--output", required=True)
     args = p.parse_args(argv)
-    {"build": build, "build_unseen": build_unseen, "build_lockbox": build_lockbox, "run": run, "score": score,
+    {"build": build, "build_unseen": build_unseen, "build_lockbox": build_lockbox, "run": run_cli, "score": score,
      "lockbox": lockbox, "semantic_inputs": semantic_inputs, "compare_layers": compare_layers}[args.step](args)
 
 
