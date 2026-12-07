@@ -248,13 +248,16 @@ def _boot_pair_diff(a, b, metric, reps=2000, seed=0):
     return [float(np.mean(list(d.values()))), float(np.percentile(boot, 2.5)), float(np.percentile(boot, 97.5))]
 
 
-def score_outputs(pilot_path, inputs_path, baseline_path, variants, slots, project_groups=None, reps=2000):
+def score_outputs(pilot_path, inputs_path, baseline_path, variants, slots, project_groups=None, reps=2000, limit=None):
     """Pair-macro evaluation of induced runs against a stored full-graph baseline."""
     import jev_walk_v2 as V
 
     group = V.load_groups(project_groups or V.GROUPS)
     valid = V.load_slot_graph(inputs_path)
-    pilot = {(o["slot"], o["sample_id"]): o for o in jp.read_jsonl(os.path.expanduser(pilot_path))}
+    pilot_rows = jp.read_jsonl(os.path.expanduser(pilot_path))
+    if limit:
+        pilot_rows = [o for slot in slots for o in [x for x in pilot_rows if x["slot"] == slot][:limit]]
+    pilot = {(o["slot"], o["sample_id"]): o for o in pilot_rows}
 
     def load(p):
         return {(r["slot"], r["sample_id"]): r for r in jp.read_jsonl(os.path.expanduser(p))}
@@ -299,6 +302,7 @@ def main(argv=None):
     p.add_argument("--baseline", help="--score: stored full-graph response JSONL")
     p.add_argument("--responses", nargs="*", default=[], help="--score: name=response.jsonl")
     p.add_argument("--reps", type=int, default=2000)
+    p.add_argument("--limit", type=int, help="--score: use the first N pilot samples per slot, matching walk_v2 run")
     p.add_argument("--output")
     args = p.parse_args(argv)
     if args.score:
@@ -306,7 +310,7 @@ def main(argv=None):
             p.error("--score needs --baseline and --responses name=path")
         variants = dict(x.split("=", 1) for x in args.responses)
         result = score_outputs(args.pilot, args.inputs, args.baseline, variants, args.slots,
-                               args.project_groups, args.reps)
+                               args.project_groups, args.reps, args.limit)
         for slot, row in result["slots"].items():
             print(f"{slot}: {row['n_pairs']} pairs")
             for name, m in row["runs"].items():

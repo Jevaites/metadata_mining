@@ -101,6 +101,7 @@ import jev_open_topdown as T  # noqa: E402
 import jev_pilot as jp  # noqa: E402
 import jev_questions as W  # noqa: E402
 import jev_induced_dag as ID  # noqa: E402
+import jev_agentic as A  # noqa: E402
 from rerank_prompt import count_tokens  # noqa: E402
 
 TREES = {"biome": "auto", "feature": "curated", "material": "curated"}
@@ -245,6 +246,7 @@ def question(o, node, F, opts, order, mixed):
     label = None if node == jp.ROOT else F.ctx.label(node)
     g = bool(o.get("slot_guidance"))
     instr = W.which_branch_mixed(o["slot"], label, g) if mixed else W.which_branch(o["slot"], label, g)
+    instr = A.instructions(instr, (o.get("_agent_context") or {}).get(node))
     return jp.choice_question(instr, [x[0] for x in opts], [x[2] for x in opts], order)
 
 
@@ -253,7 +255,7 @@ def plan_node(F, node, tr, o, cfg, st_tok, seed, calib_ids=(), short_ids=(), bud
     options are added to every chunk. budget: tokens per question (default T.Q_BUDGET; smaller after Jev refused a
     question as too long). -> (options, [(question, indices of its options)])."""
     budget = budget or T.Q_BUDGET
-    if not calib_ids and not short_ids and not any(cfg[k] for k in DESCRIBED):
+    if not o.get("_agent_context") and not calib_ids and not short_ids and not any(cfg[k] for k in DESCRIBED):
         return T.chunk_questions(F, node, tr, o, st_tok, seed, budget)
     opts = node_options(F, node, tr, o, cfg)
     taken = {x[0] for x in opts}
@@ -429,6 +431,7 @@ async def ask(client, o, F, args, cfg):
         induced["gold_retrieved"] = gold in induced.pop("seeds")
         induced["gold_in_closure"] = gold in tr["nodes"] and gold in full_answers
     state = walk_state(o, cfg)
+    agent = A.Memory(args.agentic_state) if getattr(args, "agentic_state", None) else None
     st_tok = count_tokens(json.dumps(state))
     S = Search(cfg, args.alpha)
     start_route, start_done = T.advance(F, (jp.ROOT,), tr)
@@ -495,6 +498,12 @@ async def ask(client, o, F, args, cfg):
         nodes = sorted({e.node for e in todo})
         if not nodes:
             break
+        if agent is not None:
+            if agent.global_state:
+                state["navigation_memory"] = agent.state(todo, S, F)
+            contexts = {n: agent.context(n, todo, F) for n in nodes}
+            o["_agent_context"] = {n: context for n, context in contexts.items() if context}
+            st_tok = count_tokens(json.dumps(state))
         finals, probs = {}, {}
         ask_nodes = [n for n in nodes if not (cfg["merge"] and n in S.answers)]
         excl = {e.node for e in todo}
@@ -518,10 +527,18 @@ async def ask(client, o, F, args, cfg):
                 else:
                     for j, (q, _) in enumerate(chunks):
                         qs[f"n{i}c{j}"] = (q, count_tokens(json.dumps(q)))
+            if agent is not None and agent.asks_fit:
+                for i, n in enumerate(nodes):
+                    if n == jp.ROOT or n not in ask_nodes:
+                        continue
+                    q = A.fit_question(W.SLOT[o["slot"]], F.ctx.label(n), agent.routes(n, todo, F))
+                    qs[f"v{i}"] = (q, count_tokens(json.dumps(q)))
             try:
                 answers = await send(qs) if qs else {}
                 break
             except TooLong as e:
+                if e.key.startswith("v"):
+                    raise
                 n = nodes[int(re.match(r"n(\d+)", e.key)[1])]
                 shrink[n] = shrink.get(n, 1.0) * 0.75
                 if shrink[n] < 0.2:
@@ -570,6 +587,13 @@ async def ask(client, o, F, args, cfg):
                 probs[n] = jp.mean_probs(answers, [f"n{i}"], names)
             if cfg["merge"]:
                 S.answers[n] = (plans[n], probs[n])
+        fits = {n: (float(answers[f"v{i}"].noul) if f"v{i}" in answers else 1.0) for i, n in enumerate(nodes)}
+        active = A.active_nodes(nodes, fits) if agent is not None and agent.hard_verify else set(nodes)
+        if agent is not None:
+            for n in ask_nodes:
+                agent.record(n, todo, F, plans[n][0], probs[n],
+                             fit=fits[n] if agent.asks_fit and n != jp.ROOT else None,
+                             rejected=n not in active)
         trace.append({n: dict(sorted(((x[0], round(float(p), 4)) for x, p in zip(plans[n][0], probs[n])),
                                      key=lambda kv: -kv[1])[:5]) for n in nodes if n in ask_nodes})
         # expand every asked entry (in entry order, as jev_open_topdown.ask)
@@ -577,6 +601,8 @@ async def ask(client, o, F, args, cfg):
         reentry = []
         for e in todo:
             e.expanded = True
+            if e.node not in active:
+                continue
             opts = plans[e.node][0]
             st = step_scores(probs[e.node], cfg["average"])
             for (name, child, _), pc, sc in zip(opts, probs[e.node], st):
@@ -610,6 +636,8 @@ async def ask(client, o, F, args, cfg):
            "has_paper": bool(o.get("paper")), "text_chars": [len(o["text"]), len(o.get("text_full") or o["text"])]}
     if induced is not None:
         rec["induced"] = induced
+    if agent is not None:
+        rec["agentic"] = agent.diagnostics()
     if len(cps) > 1:
         rec["checkpoints"] = {name: snaps[name] for name, _ in cps}
     # ------------------------------------------------------------------ the final Choice (picking)
@@ -623,10 +651,17 @@ async def ask(client, o, F, args, cfg):
         if (tuple(cands), similar) in done:
             return dict(done[(tuple(cands), similar)], usage_in=0)
         fstate = walk_state(o, cfg, similar=similar)
+        if agent is not None and agent.final_global:
+            fstate["navigation_memory"] = agent.final_state(cands, S, F)
         names = jp.option_names(cands, ctx)
         descs = [describe_term(t, ctx, cfg) for t in cands]
+        if agent is not None and agent.final_evidence:
+            descs = [agent.describe_candidate(d, t, S, F) for d, t in zip(descs, cands)]
         order = jp.orders(len(cands), 1, (args.seed, o["slot"], o["sample_id"], "v2final"))[0]
-        q = jp.choice_question(W.which_term(o["slot"], bool(o.get("slot_guidance"))), names, descs, order)
+        instr = W.which_term(o["slot"], bool(o.get("slot_guidance")))
+        if agent is not None and (agent.final_global or agent.final_evidence):
+            instr = A.final_instructions(instr, candidate_specific=agent.final_evidence)
+        q = jp.choice_question(instr, names, descs, order)
         r = await client.system_one(fstate, {"final": q})
         p = jp.mean_probs(r.answers, ["final"], names)
         out = done[(tuple(cands), similar)] = {"probs": [round(float(x), 4) for x in p], "usage_in": jp.usage_in(r)}
@@ -703,8 +738,8 @@ def apply_holdout(inputs, holdout):
     return dict(inputs, slots=slots)
 
 
-CODE = ("jev_walk_v2.py", "jev_induced_dag.py", "jev_questions.py", "jev_open_topdown.py", "jev_pilot.py",
-        "jev_final_choice.py")
+CODE = ("jev_walk_v2.py", "jev_induced_dag.py", "jev_agentic.py", "jev_questions.py", "jev_open_topdown.py",
+        "jev_pilot.py", "jev_final_choice.py")
 _MD5 = {}
 
 
@@ -723,7 +758,8 @@ def settings(args):
     the request cache replays whatever did not change)."""
     out = {k: getattr(args, k, None) for k in ("budget_mult", "checkpoints", "budget_override", "expand", "alpha",
                                                "calib", "shortcuts", "beam", "finalists", "max_cands", "final",
-                                               "final_plain", "model", "seed", "induced_k", "induced_answers")}
+                                               "final_plain", "model", "seed", "induced_k", "induced_answers",
+                                               "agentic_state")}
     if getattr(args, "slot_guidance", False):  # only when on: earlier outputs keep their fingerprints
         out["slot_guidance"] = True
     out["md5"] = {k: md5_of(getattr(args, k, None)) for k in ("pilot", "inputs", "holdout", "papers", "curated",
@@ -798,6 +834,8 @@ def run(args):
     if args.induced:
         print("  induced DAG: " + ", ".join(f"{s} K={k}" for s, k in args.induced.items())
               + f", answers={args.induced_answers}")
+    if args.agentic_state:
+        print(f"  agentic state: {args.agentic_state}")
     gold = {(o["slot"], o["sample_id"]): o["gold"] for o in pilot}
     for slot in args.slots:
         rs = [r for r in records if r["slot"] == slot]
@@ -1921,6 +1959,8 @@ def main(argv=None):
                         "all slots or slot=K values, e.g. biome=50 feature=1000 material=1000")
     r.add_argument("--induced_answers", choices=ID.ANSWER_MODES, default="retrieved",
                    help="induced DAG stopping points: retrieved seeds only, or every valid answer in their ancestor closure")
+    r.add_argument("--agentic_state", choices=A.MODES,
+                   help="carry code-managed navigation memory through the walk; verify also gates branches with a Noul")
     r.add_argument("--no_final", dest="final", action="store_false", help="skip the final Choices")
     r.add_argument("--no_final_plain", dest="final_plain", action="store_false",
                    help="skip the second final Choice (without the similar samples)")

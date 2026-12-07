@@ -37,6 +37,9 @@
 #   bash experiments/run_jev_followups.sh walk_v2_induced  # embedding-induced DAG traversal on unseen labels:
 #                                                    # K=1000 / 2000 retrieved-only and K=1000 closure-answer graphs,
 #                                                    # then pair-macro scoring against the full semantic graph (~$2.0)
+#   bash experiments/run_jev_followups.sh walk_v2_agentic  # redesigned code-managed navigation memory on the full
+#                                                    # semantic graph: path-local; + symmetric final evidence; + soft
+#                                                    # verification, then pair-macro scoring against the stateless base
 #   LOCKBOX_ARM=full LOCKBOX_MULT=3 bash experiments/run_jev_followups.sh walk_v2_lockbox  # confirmation, once, at
 #                                                    # the end: base and the frozen configuration on the lockbox set
 #                                                    # (430 samples, 34 unseen-label pairs; ~$2), then its score
@@ -262,6 +265,27 @@ if [ "${1:-all}" = "walk_v2_induced" ]; then
     python3 experiments/jev_induced_dag.py --score --pilot $P --inputs $SEM \
       --baseline $O/${SET}sem_v2_base.jsonl --responses $RESP \
       --output $O/induced_dag_score_${SET}.json
+  done
+  exit 0
+fi
+
+if [ "${1:-all}" = "walk_v2_agentic" ]; then
+  # Jev makes only typed branch / fit judgments; code owns the persistent memory and verify truth table.
+  ACACHE=${AGENTIC_CACHE:-$J/jev_cache_agentic.jsonl}
+  sem_inputs
+  for SET in ${AGENTIC_SETS:-unseen}; do
+    v2_files $SET
+    [ -f $O/${SET}sem_v2_base.jsonl ] || { echo "missing $O/${SET}sem_v2_base.jsonl: run walk_v2_layers first"; exit 1; }
+    RESP=""
+    for MODE in ${AGENTIC_VARIANTS:-path path_final path_verify}; do
+      OUT=$O/${SET}_v2_agentic_${MODE}.jsonl
+      python3 experiments/jev_walk_v2.py run --arm=base --pilot $P $HOLD --inputs $SEM \
+        --agentic_state $MODE --cache $ACACHE --output $OUT
+      RESP="$RESP $MODE=$OUT"
+    done
+    python3 experiments/jev_induced_dag.py --score --pilot $P --inputs $SEM \
+      --baseline $O/${SET}sem_v2_base.jsonl --responses $RESP \
+      --output $O/agentic_score_${SET}.json
   done
   exit 0
 fi

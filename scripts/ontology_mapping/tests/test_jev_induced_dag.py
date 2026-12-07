@@ -110,3 +110,22 @@ def test_score_outputs_refuses_incomplete_runs(tmp_path):
     with pytest.raises(ValueError, match="missing induced=1"):
         ID.score_outputs(str(pilot), str(inputs), str(baseline), {"induced": str(empty)}, ["feature"], str(groups))
 
+
+def test_score_outputs_limit_accepts_matching_partial_run(tmp_path):
+    pilot = tmp_path / "pilot.jsonl"
+    pilot.write_text("".join(json.dumps({"slot": "feature", "sample_id": f"s{i}", "study": f"st{i}",
+                                         "gold": "A"}) + "\n" for i in (1, 2)))
+    inputs = tmp_path / "inputs.json"
+    inputs.write_text(json.dumps({"semantic_graph": {"answers": {"biome": [], "feature": ["A"], "material": []}}}))
+    groups = tmp_path / "groups.tsv"
+    groups.write_text("study_code\tproject_group\nst1\tg1\nst2\tg2\n")
+    record = {"slot": "feature", "sample_id": "s1", "gold_in_tree": True, "gold_scored": True,
+              "cands": ["A"], "walk_pick": "A", "final_plain": {"probs": [1.0]}, "questions": 1}
+    baseline = tmp_path / "base.jsonl"
+    baseline.write_text(json.dumps(record) + "\n")
+    induced = tmp_path / "induced.jsonl"
+    induced.write_text(json.dumps(record) + "\n")
+    result = ID.score_outputs(str(pilot), str(inputs), str(baseline), {"induced": str(induced)}, ["feature"],
+                              str(groups), reps=5, limit=1)
+    assert result["slots"]["feature"]["n_samples"] == 1
+

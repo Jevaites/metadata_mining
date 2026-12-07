@@ -728,15 +728,39 @@ tokens than K=1000. Closure's higher oracle is not automatically preferable: alm
 becomes a possible stop, including abstract terms. The three live development variants are therefore needed to
 measure whether reduced branching and the answer policy improve final top-1 / top-3, not just gold coverage.
 
-Live retrieved-only runs (2026-12-07; pair macro, project-group bootstrap): K=1000 / K=2000 feature exact hit@1 is
-.334 / .346 versus .331 on the full graph, with K=2000 difference +.015 (95% bootstrap interval −.011, +.040);
-material is .473 / .461 versus .467, while hit@3 is .667 / .698 versus .679 (K=2000 difference +.019, interval
-−.014, +.055). Biome is unchanged within noise. K=2000 restores candidate coverage to within .006 of the full
-graph for feature and exactly matches it for material, using 0.4 / 0.5 fewer walk questions respectively. No final
-accuracy difference is statistically resolved. The two runs used $1.31 of unique Jev requests; the dry-run estimate
-was low because real probabilities kept more frontier branches active. The closure K=1000 run remains pending.
+Live runs (2026-12-07; pair macro, project-group bootstrap): retrieved K=1000 / K=2000 feature exact hit@1 is .334 /
+.346 versus .331 on the full graph, with K=2000 difference +.015 (95% bootstrap interval −.011, +.040); material is
+.473 / .461 versus .467, while hit@3 is .667 / .698 versus .679 (K=2000 difference +.019, interval −.014, +.055).
+Biome is unchanged within noise. K=2000 restores candidate coverage to within .006 of the full graph for feature and
+exactly matches it for material, using 0.4 / 0.5 fewer walk questions respectively. Closure K=1000 increases candidate
+coverage relative to retrieved K=1000 (.587 vs .570 feature; .849 vs .805 material), but hit@1 is .329 / .464 and
+hit@3 .453 / .682: effectively the full graph's .331 / .467 and .453 / .679, not an improvement. Among valid-slot
+samples, closure's top-1 is a non-retrieved ancestor in 40/516 feature and 12/297 material cases; only 9/91 and 9/33
+changed predictions are broader than the retrieved-only prediction, so abstract stopping is present but is not the
+main source of changes. No final accuracy difference is statistically resolved. All three runs used $1.69 of unique
+Jev requests; the dry-run estimate was low because real probabilities kept more frontier branches active.
+
+Stateful agentic traversal (`jev_agentic.py`, 2026-12-07): an alternative on the full semantic DAG, motivated by
+TypeSafe's hierarchical-classification and simple-memory cookbooks but designed around Jev's weakness with generation
+and multi-hop indirection. Jev does not write a chain of thought; code maintains explicit, logged traversal state.
+The first implementation's `history` mode exposed the last judgments from every competing beam path globally and to
+the final Choice; `verify` also hard-pruned a branch when a companion Noul was below .3. In a first-50-per-slot live
+pilot (20 / 17 / 11 valid label-project pairs), history changed biome / feature / material hit@1 by +.033 / −.078 /
+−.030 and verify by +.017 / −.098 / 0. Feature walk exact was unchanged by history while final exact fell .078: the
+global memory, not coverage, damaged final selection. It could simultaneously call estuary and sea-grass bed
+"strongly supported" because local conditional Choice probabilities were misrepresented as global evidence. Hard
+verification rejected at least one branch for 100% / 66% / 84% of biome / feature / material samples and did not
+help. The legacy modes remain reproducible but are not runner defaults.
+
+Redesign: `path` puts only ancestor judgments from the particular ontology path inside its branch question, calls the
+Choice result merely "locally favored" (no probability band), and keeps the final Choice stateless. `path_final` adds
+the same candidate-specific structural evidence field to every final option, never a global favored-candidate list.
+`path_verify` additionally records companion-Noul bands as candidate-specific evidence, but never prunes or changes a
+search score. `run_jev_followups.sh walk_v2_agentic` now runs these three modes and scores them against the stateless
+semantic base. Fake 50-per-slot dry runs are 1.47M / 1.83M / 2.53M tokens ($.06 / $.08 / $.11); run a live pilot
+before the full 1,383-sample unseen set.
 Tests: `tests/test_jev_walk_v2.py`, `tests/test_jev_induced_dag.py` (7), `tests/test_jev_papers.py`, and
-`tests/test_semantic_slot_graph.py`.
+`tests/test_semantic_slot_graph.py`; the agentic memory / verification truth table is in `tests/test_jev_agentic.py`.
 
 MIxS / ENVO guidance used for the slots: env_local_scale = ENVO terms of smaller grain than the biome, or for host
 samples anatomical terms (UBERON, PO); env_medium = ENVO environmental material, or for host samples anatomical terms
