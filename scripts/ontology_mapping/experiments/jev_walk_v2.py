@@ -826,6 +826,158 @@ class _NoCalls:
         raise LookupError(f"cache miss ({', '.join(questions)})")
 
 
+# ----------------------------------------------------------------------------- finals (step 2: the final pick alone)
+FINAL_LISTS = ("w30", "w10", "rrf10", "rrf20")
+
+
+def rrf(*lists, k0=10):
+    """Reciprocal-rank fusion: score(t) = sum over lists of 1 / (k0 + rank), ties in first-seen order."""
+    s = {}
+    for lst in lists:
+        for i, t in enumerate(lst):
+            s[t] = s.get(t, 0.0) + 1.0 / (k0 + i + 1)
+    return sorted(s, key=lambda t: -s[t])
+
+
+def final_lists(rec, o, answers, names=FINAL_LISTS):
+    """{name: candidate ids}: wK = the walk's first K candidates (finished first, then by score); rrfK = the first K of
+    the walk's candidates fused with the sample's retrieval ranking (pilot field `retrieved`, slot answers only)."""
+    walk = list(rec["cands"])
+    ret = [t for t in (o.get("retrieved") or []) if t in answers]
+    out = {}
+    for n in names:
+        m = re.fullmatch(r"(w|rrf)(\d+)", n)
+        if not m:
+            raise SystemExit(f"unknown candidate list {n!r}: wK or rrfK")
+        out[n] = walk[:int(m[2])] if m[1] == "w" else rrf(walk, ret)[:int(m[2])]
+    return out
+
+
+async def send_group_to(client, state, g):
+    """One request; split in two when Jev finds it too long, down to one question (TooLong)."""
+    try:
+        return [await client.system_one(state, g)]
+    except Exception as e:
+        if not too_long(e):
+            raise
+        keys = list(g)
+        if len(keys) == 1:
+            raise TooLong(keys[0]) from e
+        h = len(keys) // 2
+        return (await send_group_to(client, state, {k: g[k] for k in keys[:h]})) + \
+            (await send_group_to(client, state, {k: g[k] for k in keys[h:]}))
+
+
+async def ask_finals(client, o, rec, F, args):
+    """The final Choice over each candidate list, with and without the similar samples, in --orders option orders
+    (order 0 = the walk's own final order). -> {finals: {list: {sim | plain: [probs per order]}}} (None for a list
+    whose question Jev refuses as too long)."""
+    cfg = arm_config(rec["arm"])
+    tr = F.tree(tree_name(F, o["slot"]), o["slot"], o["study"])
+    lists = final_lists(rec, o, tr["answers"], args.lists)
+    out = {"slot": o["slot"], "sample_id": o["sample_id"], "study": o["study_code"], "arm": "finals",
+           "source_arm": rec["arm"], "lists": lists, "finals": {}, "usage": {"in": 0}, "requests": 0, "too_long": []}
+    seed = (args.seed, o["slot"], o["sample_id"], "v2final")
+    for mode, similar in (("sim", True), ("plain", False)):
+        state = walk_state(o, cfg, similar=similar)
+        st_tok = count_tokens(json.dumps(state))
+        qs, names = {}, {}
+        for name, cands in lists.items():
+            if len(cands) < 2:
+                continue
+            names[name] = jp.option_names(cands, F.ctx)
+            descs = [describe_term(t, F.ctx, cfg) for t in cands]
+            for j, order in enumerate(jp.orders(len(cands), args.orders, seed)):
+                q = jp.choice_question(W.which_term(o["slot"], False), names[name], descs, order)
+                qs[f"{name}_o{j}"] = (q, count_tokens(json.dumps(q)))
+        answers = {}
+        while qs:
+            try:
+                for g in T.split_requests(qs, st_tok):
+                    for r in await send_group_to(client, state, g):
+                        answers.update(r.answers)
+                        out["usage"]["in"] += jp.usage_in(r)
+                        out["requests"] += 1
+                break
+            except TooLong as e:  # that list's questions are dropped; the others are asked again (cache)
+                bad = e.key.rsplit("_o", 1)[0]
+                out["too_long"].append(f"{mode}:{bad}")
+                qs = {k: v for k, v in qs.items() if not k.startswith(bad + "_o")}
+                names.pop(bad, None)
+        for name, cands in lists.items():
+            if not cands:
+                p = None
+            elif len(cands) == 1:
+                p = [[1.0]] * args.orders
+            elif name not in names:
+                p = None
+            else:
+                p = [[round(float(x), 4) for x in jp.mean_probs(answers, [f"{name}_o{j}"], names[name])]
+                     for j in range(args.orders)]
+            out["finals"].setdefault(name, {})[mode] = p
+    return out
+
+
+def finals(args):
+    """(API) step 2: new final Choices over the candidates of a stored walk run (--responses; no walk question is
+    asked again). Candidate lists --lists (w30 = the walk's own), --orders option orders each, with and without the
+    similar samples; one JSONL line per sample. Scored by jev_conformal.py --finals."""
+    want = {"lists": list(args.lists), "orders": args.orders, "model": args.model, "seed": args.seed,
+            "source": md5_of(args.responses), "pilot": md5_of(args.pilot), "inputs": md5_of(args.inputs),
+            "code": {f: md5_of(os.path.join(HERE, f)) for f in CODE}}
+    recs = {(r["slot"], r["sample_id"]): r for r in jp.read_jsonl(args.responses) if r["slot"] in args.slots}
+    pilot = [o for o in jp.read_jsonl(args.pilot) if (o["slot"], o["sample_id"]) in recs]
+    if args.limit:
+        pilot = [o for s in args.slots for o in [x for x in pilot if x["slot"] == s][:args.limit]]
+    if not pilot:
+        raise SystemExit(f"no sample of {args.pilot} in {args.responses}")
+    if not all(o.get("similar") for o in pilot):
+        raise SystemExit("the final Choice needs the similar samples in the pilot: run `build` with --similar_pilot")
+    lock, group = load_lockbox(args.lockbox), load_groups(args.project_groups)
+    if any(o["study"] in lock for o in pilot):
+        raise SystemExit("this set holds lockbox samples: finals is a development step")
+    if not (args.force or args.dry_run) and os.path.exists(path(args.output)):
+        have = {(r["slot"], r["sample_id"]) for r in jp.read_jsonl(args.output) if r.get("settings") == want}
+        if all((o["slot"], o["sample_id"]) in have for o in pilot):
+            print(f"finals: {args.output} is complete with the same settings: not rerun (--force to rerun)")
+            return
+    pilot = [dict(o, study=group.get(o["study"], o["study"]), study_code=o["study"]) for o in pilot]
+    inputs = apply_holdout(json.load(open(path(args.inputs))), load_holdout(args.holdout))
+    cfgs = {arm_config(r["arm"])["part_of"] for r in recs.values()}
+    Fs = forests(dev_inputs(inputs, lock, group), args, {"part_of": any(cfgs)})
+    if args.replay_only:
+        cache = jp.CachedClient(_NoCalls(), path(args.cache or os.path.join(os.path.dirname(args.output),
+                                                                              "jev_cache.jsonl")), args.model)
+        client, opener = cache, None
+    else:
+        client, opener, cache = jp.make_client(args)
+    t0 = time.time()
+    results, errors = jp.gather(pilot, lambda o: ask_finals(client, o, recs[(o["slot"], o["sample_id"])],
+                                                            Fs[o["slot"]], args), opener, args.workers)
+    out = [r for r in results if r]
+    for r in out:
+        r["settings"] = want
+    n_in = sum(r["usage"]["in"] for r in out)
+    print(f"finals ({', '.join(args.lists)} x {args.orders} orders x sim / plain) over {args.responses}: {len(out)} / "
+          f"{len(pilot)} samples in {time.time() - t0:.0f}s, {sum(r['requests'] for r in out):,} requests, "
+          f"{n_in:,} input tokens = ${n_in / 1e6 * jp.PRICE_IN:.2f}")
+    if any(r["too_long"] for r in out):
+        print(f"  {sum(bool(r['too_long']) for r in out)} samples with a list too long for Jev (left out of that list)")
+    if args.fake and args.dry_run:
+        print("  o200k estimate with fake answers")
+    if cache:
+        print(f"  cache {cache.path}: {cache.hits} replayed, {cache.misses} new requests "
+              f"({cache.new_tokens:,} tokens = ${cache.new_tokens / 1e6 * jp.PRICE_IN:.2f} spent now)")
+    if not args.dry_run:
+        with open(path(args.output), "w") as handle:
+            for r in out:
+                handle.write(json.dumps(r) + "\n")
+        print(f"  wrote {args.output}")
+    if errors:
+        raise SystemExit(f"finals: {len(errors)} samples failed, e.g. {errors[0]}; rerun the same command (answered "
+                         f"requests come from the cache)")
+
+
 # ----------------------------------------------------------------------------- build
 def biome_ranking(args, pilot, branch, Tr=None):
     """{sample_id: the biome branch's answers, best first} for the pilot's biome samples: the retrieval score of
@@ -1771,6 +1923,29 @@ def main(argv=None):
                         "terms first) and refer every walk and final question to it")
     r.add_argument("--output", required=True)
     r.add_argument("--cache", default=None, help="default: jev_cache.jsonl next to --output")
+    fi = sub.add_parser("finals", help="(API) step 2: new final Choices over a stored walk run's candidates")
+    fi.add_argument("--pilot", required=True)
+    fi.add_argument("--responses", required=True, help="the stored walk run (e.g. $O/unseensem_v2_base.jsonl)")
+    fi.add_argument("--inputs", required=True, help="the inputs that run used ($F/inputs_semantic.json)")
+    fi.add_argument("--holdout", default=None)
+    fi.add_argument("--lists", nargs="+", default=list(FINAL_LISTS), help="wK (the walk's first K) or rrfK (fused "
+                    "with retrieval)")
+    fi.add_argument("--orders", type=int, default=3)
+    fi.add_argument("--slots", nargs="+", default=SLOTS)
+    fi.add_argument("--limit", type=int, default=0)
+    fi.add_argument("--curated", default=os.path.join(HERE, "curated_top_layer.tsv"))
+    fi.add_argument("--model", default="jev-1.14.0")
+    fi.add_argument("--seed", type=int, default=0)
+    fi.add_argument("--workers", type=int, default=8)
+    fi.add_argument("--api_key_path", default="~/MicrobeAtlasProject/jev_api_key_lab")
+    fi.add_argument("--fake", action="store_true")
+    fi.add_argument("--dry_run", action="store_true")
+    fi.add_argument("--replay_only", action="store_true")
+    fi.add_argument("--force", action="store_true")
+    fi.add_argument("--lockbox", default=LOCKBOX)
+    fi.add_argument("--project_groups", default=GROUPS)
+    fi.add_argument("--output", required=True)
+    fi.add_argument("--cache", default=None)
     s = sub.add_parser("score")
     s.add_argument("--pilots", nargs="+", required=True, help="set=pilot, e.g. gated=$F/gated_walk_v2.jsonl")
     s.add_argument("--inputs", required=True)
@@ -1852,7 +2027,7 @@ def main(argv=None):
     k.add_argument("--output", required=True)
     args = p.parse_args(argv)
     {"build": build, "build_unseen": build_unseen, "build_lockbox": build_lockbox, "run": run_cli, "score": score,
-     "lockbox": lockbox, "semantic_inputs": semantic_inputs, "compare_layers": compare_layers}[args.step](args)
+     "lockbox": lockbox, "semantic_inputs": semantic_inputs, "compare_layers": compare_layers, "finals": finals}[args.step](args)
 
 
 if __name__ == "__main__":

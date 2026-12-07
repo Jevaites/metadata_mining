@@ -765,3 +765,14 @@ def test_the_paper_subset_comes_from_the_arms_that_used_papers(tmp_path):
     V.score(a)
     res = json.loads((tmp_path / "s.json").read_text())["material"]["unseen"]
     assert res["with a paper"]["n"] == 2 and res["without a paper"]["n"] == 3
+
+
+def test_rrf_and_final_lists():
+    assert V.rrf(["a", "b", "c"], ["c", "d"]) == ["c", "a", "b", "d"]  # c: 1/13 + 1/11 beats a: 1/11
+    rec = {"cands": ["a", "b", "c"]}
+    o = {"retrieved": ["x", "c", "d", "notanswer"]}
+    out = V.final_lists(rec, o, {"a", "b", "c", "d", "x"}, ["w2", "w30", "rrf3"])
+    assert out["w2"] == ["a", "b"] and out["w30"] == ["a", "b", "c"]
+    assert out["rrf3"] == ["c", "a", "x"]  # c in both lists first; then a and x (rank 1 in one list), first seen first
+    with pytest.raises(SystemExit):
+        V.final_lists(rec, o, set(), ["top10"])

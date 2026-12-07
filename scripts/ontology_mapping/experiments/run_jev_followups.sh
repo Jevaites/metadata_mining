@@ -32,6 +32,8 @@
 #                                                    # (curated trees), semantic slot graph, semantic + slot guidance
 #                                                    # (material only), compared on golds valid for their slot; per
 #                                                    # set ~$0.7 + ~$0.85 + ~$0.3 of Jev; pilots built first if missing
+#   [FINAL_SETS="unseen"] bash experiments/run_jev_followups.sh walk_v2_finals  # step 2: final Choices only over the
+#                                                    # stored base walks: w30 / w10 / rrf10 / rrf20 x 3 orders (~$4)
 #   LOCKBOX_ARM=full LOCKBOX_MULT=3 bash experiments/run_jev_followups.sh walk_v2_lockbox  # confirmation, once, at
 #                                                    # the end: base and the frozen configuration on the lockbox set
 #                                                    # (430 samples, 34 unseen-label pairs; ~$2), then its score
@@ -213,6 +215,22 @@ if [ "${1:-all}" = "walk_v2_layers" ]; then
               semantic=$F/inputs_semantic.json,$O/${SET}sem_v2_base.jsonl \
               semantic_guided=$F/inputs_semantic.json,$O/${SET}semg_v2_base.jsonl --output $O/compare_layers_${SET}.json
   done
+  exit 0
+fi
+
+if [ "${1:-all}" = "walk_v2_finals" ]; then
+  # 5e step 2 (codex-cited-papers-review.md, jev-conformal-sets-results.md): new final Choices over the stored base
+  # walks of the semantic layer (no walk question again): candidate lists w30 (the walk's own), w10, rrf10, rrf20
+  # (walk fused with retrieval), 3 option orders each, with and without the similar samples. ~$4 of Jev for the three
+  # sets. FINAL_SETS = unseen gated random (default). Then the score (no API): jev_conformal.py --finals.
+  sem_inputs
+  for SET in ${FINAL_SETS:-unseen gated random}; do
+    v2_files $SET
+    [ -f $O/${SET}sem_v2_base.jsonl ] || { echo "missing $O/${SET}sem_v2_base.jsonl: run walk_v2_layers first"; exit 1; }
+    python3 experiments/jev_walk_v2.py finals --pilot $P $HOLD --responses $O/${SET}sem_v2_base.jsonl --inputs $SEM \
+      --cache $J/jev_cache.jsonl --output $O/${SET}_finals.jsonl
+  done
+  python3 experiments/jev_conformal.py --finals --sets ${FINAL_SETS:-unseen gated random}
   exit 0
 fi
 
