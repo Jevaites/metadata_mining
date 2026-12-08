@@ -36,6 +36,10 @@
 #                                                    # stored base walks: w30 / w10 / rrf10 / rrf20 x 3 orders (~$4)
 #   [GRADED_SETS="unseen"] bash experiments/run_jev_followups.sh graded  # one relation question per candidate over a
 #                                                    # wider pool (set-valued design; ~$1.5-2.5 per set)
+#   bash experiments/run_jev_followups.sh imagined_free    # (no API) merged label + imagined rankings; imagined
+#                                                    # prototypes for unseen terms in the supervised model
+#   LOOKAHEAD_RANKING=<ranking> bash experiments/run_jev_followups.sh lookahead_proto  # look-ahead ranked by imagined
+#                                                    # samples (unseen set, ~$1)
 #   bash experiments/run_jev_followups.sh walk_v2_induced  # embedding-induced DAG traversal on unseen labels:
 #                                                    # K=1000 / 2000 retrieved-only and K=1000 closure-answer graphs,
 #                                                    # then pair-macro scoring against the full semantic graph (~$2.0)
@@ -308,6 +312,32 @@ if [ "${1:-all}" = "graded" ]; then
     python3 experiments/jev_graded.py score --pilot $P --responses $O/${SET}sem_v2_base.jsonl \
       --graded $O/${SET}_graded.jsonl --output $O/graded_score_${SET}.json
   done
+  exit 0
+fi
+
+if [ "${1:-all}" = "imagined_free" ]; then
+  # imagined-sample follow-ups 1-2 (no API; free-tests-pooling-and-prototypes.md): merged rankings (label + imagined)
+  # on unseen + pilots; imagined-sample prototypes for terms without training samples in the supervised model
+  python3 experiments/prototype_recall.py --output $O/prototype_recall_merges.json
+  python3 experiments/open_prototypes.py --output $O/open_prototypes.json
+  exit 0
+fi
+
+if [ "${1:-all}" = "lookahead_proto" ]; then
+  # imagined-sample follow-up 3: the walk's look-ahead ("narrower terms closest to the sample") ranked by
+  # LOOKAHEAD_RANKING instead of label_syn retrieval; unseen set; base replays from the cache (it never reads the
+  # ranking), +lookahead is new (~$1). Compare with unseen_v2_+lookahead.jsonl (label_syn ranking, stage 1).
+  R=${LOOKAHEAD_RANKING:?set LOOKAHEAD_RANKING, e.g. rrf:label_syn+label_llm_kw_parents (from imagined_free)}
+  sem_inputs
+  python3 experiments/prototype_recall.py --sets unseen --output $O/prototype_recall_lookahead.json \
+    --export_pilot "unseen=$R=$F/unseenproto_walk_v2.jsonl"
+  for A in base +lookahead; do
+    python3 experiments/jev_walk_v2.py run --arm=$A --pilot $F/unseenproto_walk_v2.jsonl --holdout $F/heldout_labels.json \
+      --inputs $SEM --papers $F/paper_summaries.jsonl --cache $J/jev_cache.jsonl --output $O/unseenproto_v2_$A.jsonl
+  done
+  python3 experiments/jev_walk_v2.py score --pilots unseenproto=$F/unseenproto_walk_v2.jsonl --holdout $F/heldout_labels.json \
+    --inputs $SEM --slot_graph $SEM --responses $O/unseenproto_v2_base.jsonl $O/unseenproto_v2_+lookahead.jsonl \
+    --primary_arm +lookahead --output $O/score_walk_v2_unseenproto.json
   exit 0
 fi
 

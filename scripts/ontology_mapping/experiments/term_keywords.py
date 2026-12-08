@@ -35,6 +35,16 @@ python3 experiments/term_keywords.py generate --raw $X/term_keywords_raw.jsonl -
 python3 experiments/term_keywords.py generate --raw $X/term_keywords_raw.jsonl
 python3 experiments/term_keywords.py build --raw $X/term_keywords_raw.jsonl --output $X/llm_variants.tsv.gz
 
+v3 (2026-12-08, free-tests-pooling-and-prototypes.md): 5 imagined samples per term, only the terms valid for a slot
+(semantic slot graph), 12 real extracted records shown as style (term_keywords_prompt_v3.txt; no lockbox study):
+G="--raw $X/term_keywords_raw_v3.jsonl --n_examples 5 --term_set valid --prompt experiments/term_keywords_prompt_v3.txt --style_examples 12"
+python3 experiments/term_keywords.py generate $G --max_terms 30          # pilot, ~$0.2: read the examples
+python3 experiments/term_keywords.py batch_submit $G --dry_run           # ~$38 with the Batch API
+python3 experiments/term_keywords.py batch_submit $G
+python3 experiments/term_keywords.py batch_collect --raw $X/term_keywords_raw_v3.jsonl --n_examples 5   # rerun until all collected (<= 24 h)
+python3 experiments/term_keywords.py build --raw $X/term_keywords_raw_v3.jsonl --n_examples 5 --suffix _v3 --output $X/llm_variants_v3.tsv.gz
+python3 experiments/term_text_variants.py embed --variants $X/llm_variants_v3.tsv.gz --output $X/term_variants_v3.h5
+
 Batch API instead of the synchronous `generate` (terms already in --raw are skipped):
 python3 experiments/term_keywords.py batch_submit --raw $X/term_keywords_raw_v2.jsonl --dry_run
 python3 experiments/term_keywords.py batch_submit --raw $X/term_keywords_raw_v2.jsonl
@@ -83,12 +93,51 @@ def term_block(t, label_of):
     return "\n".join(lines)
 
 
+def style_examples(args):
+    """--style_examples real extracted records (keywords | sub-biome) for the prompt, one per study, drawn with a fixed
+    seed from the training set's samples (only samples that have extracted keywords), never from the lockbox studies
+    (nor from --exclude_pilots' studies), spread over the domains. Shown as style only: no label, no term."""
+    if not args.style_examples:
+        return ""
+    from common import read_tsv
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "embeddings"))
+    from embed_subbiomes_keywords import iter_samples
+    S = read_tsv(args.samples)
+    drop = set()
+    if args.lockbox and os.path.exists(path(args.lockbox)):
+        drop |= set(read_tsv(args.lockbox)["study_code"])
+    for p_ in args.exclude_pilots:
+        if os.path.exists(path(p_)):
+            drop |= {json.loads(line)["study"] for line in open(path(p_))}
+    S = S[~S["study_code"].isin(drop)]
+    have = dict(iter_samples(path(args.style_keywords), set(S["sample_id"]), True))
+    S = S[S["sample_id"].isin(have)]
+    if S.empty:
+        raise SystemExit("no sample left for style examples (all studies excluded, or no extracted keywords)")
+    rng = np.random.default_rng(args.style_seed)
+    picks = []
+    for dom, g in S.groupby("domain"):
+        studies = g.drop_duplicates("study_code")
+        picks += list(studies.iloc[rng.permutation(len(studies))[:max(1, args.style_examples // S["domain"].nunique())]]["sample_id"])
+    picks = picks[:args.style_examples]
+    sb = dict(iter_samples(path(args.style_sub_biomes), set(picks), False))
+    return "\n".join(f"    {{{have[s]}}} | sub-biome: {sb.get(s, '')}" for s in picks)
+
+
 def requests_for(terms, args):
     """-> list of (request_id, [term_ids], chat-completions body) for terms not done yet."""
-    system = open(PROMPT).read().replace("{n_examples}", str(args.n_examples))
+    system = open(path(args.prompt)).read().replace("{n_examples}", str(args.n_examples))
+    if "{style_examples}" in system:
+        style = style_examples(args)
+        if not style:
+            raise SystemExit(f"{args.prompt} wants style examples: pass --style_examples N")
+        system = system.replace("{style_examples}", style)
     label_of = dict(zip(terms["term_id"], terms["label"]))
     done = done_terms(args.raw)
     todo = terms[~terms["term_id"].isin(done)]
+    if args.term_set == "valid":  # only the terms that are valid answers for some slot (semantic slot graph)
+        sem = json.load(open(path(args.inputs)))["semantic_graph"]["answers"]
+        todo = todo[todo["term_id"].isin(set().union(*(set(v) for v in sem.values())) | set(SHOWCASE))]
     if args.term_set == "metalog":  # only the terms Metalog uses as labels (cheap; see the caveat in --help)
         from common import SLOTS, read_tsv
         labels = set(read_tsv(args.samples)[SLOTS].to_numpy().ravel()) - {""}
@@ -105,7 +154,7 @@ def requests_for(terms, args):
         chunk = todo.iloc[start:start + args.terms_per_request]
         user = "\n\n".join(term_block(t, label_of) for t in chunk.itertuples())
         body = {"model": args.model, "response_format": schema(list(chunk["term_id"])),
-                "max_completion_tokens": args.max_completion_tokens or 400 * len(chunk),
+                "max_completion_tokens": args.max_completion_tokens or max(400, 110 * args.n_examples) * len(chunk),
                 "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
         body.update(SAMPLINGS[sampling_for(args)])
         if args.reasoning_effort:
@@ -444,7 +493,20 @@ def main():
             s.add_argument("--reasoning_effort", default=None, choices=["none", "minimal", "low", "medium", "high"],
                            help="not sent by default (gpt-5.1: none; gpt-5-mini: medium). The other chat used low for mini")
             s.add_argument("--out_tokens_per_example", type=int, default=75, help="For the dry-run estimate only")
-            s.add_argument("--term_set", choices=["all", "metalog"], default="all",
+            s.add_argument("--prompt", default=PROMPT, help="system prompt (term_keywords_prompt_v3.txt: + real style "
+                           "examples, --style_examples)")
+            s.add_argument("--style_examples", type=int, default=0, help="real extracted records shown as style (v3: 12)")
+            s.add_argument("--style_seed", type=int, default=0)
+            s.add_argument("--style_keywords", default="~/MicrobeAtlasProject/sidequest/latest/GPT_keywords.txt")
+            s.add_argument("--style_sub_biomes", default="~/MicrobeAtlasProject/sidequest/latest/GPT_sub_biomes.txt")
+            s.add_argument("--lockbox", default="~/MicrobeAtlasProject/ontology_mapping/experiments/jev/followups/lockbox_studies.tsv")
+            s.add_argument("--exclude_pilots", nargs="*", default=[],
+                           help="no style example from these walk pilots' studies (the three evaluation sets together "
+                                "cover almost every Metalog study, so the default excludes only the lockbox: the 12 "
+                                "records are style, shown without label, for every term alike)")
+            s.add_argument("--inputs", default="~/MicrobeAtlasProject/ontology_mapping/experiments/jev/followups/inputs_semantic.json",
+                           help="the semantic slot graph (for --term_set valid)")
+            s.add_argument("--term_set", choices=["all", "metalog", "valid"], default="all",
                            help="metalog: only terms used as Metalog labels (~5 %% of the cost). Other terms then keep "
                                 "their plain label, which favours the LLM terms in open-vocabulary retrieval")
             s.add_argument("--samples", default=DEFAULTS["samples"], help="training set (for --term_set metalog)")
