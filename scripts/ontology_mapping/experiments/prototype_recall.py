@@ -113,6 +113,10 @@ def main(argv=None):
     a.add_argument("--sub_biomes", default="~/MicrobeAtlasProject/metalog/sub_biomes__large1024.npz")
     a.add_argument("--sets", nargs="+", default=["unseen", "gated", "random"])
     a.add_argument("--output", default=C.O + "/prototype_recall.json")
+    a.add_argument("--export", default=None, help="also write each sample's top --export_k terms per --export_variants "
+                   "(JSON {set|slot|sample_id: {variant: [term ids]}}), e.g. for jev_graded.py build")
+    a.add_argument("--export_variants", nargs="+", default=["label_llm_kw_parents", "label"])
+    a.add_argument("--export_k", type=int, default=20)
     args = a.parse_args(argv)
     ctx, F, group, valid, rctx = C.load_ctx()
     P = C.Prep(ctx, F, rctx)
@@ -123,7 +127,7 @@ def main(argv=None):
     row_of, E = load_h5(args.vectors)
     T = term_side(variants, llm, row_of, E, terms)
     (kr, K), (sr, B) = load_npz(args.keywords), load_npz(args.sub_biomes)
-    res = {}
+    res, export = {}, {}
     for name in args.sets:
         pilot = {(o["slot"], o["sample_id"]): o for o in jp.read_jsonl(C.SETS[name][0])}
         runs = {(r["slot"], r["sample_id"]): r for r in jp.read_jsonl(BASE[name])}
@@ -153,6 +157,8 @@ def main(argv=None):
                 pools = {"walk": walk, "walk+retrieved20": list(dict.fromkeys(walk + ret20))}
                 for v, sv in S.items():
                     order = [ans_ids[j] for j in np.argsort(-sv[i], kind="stable")[:50]]
+                    if args.export and v in args.export_variants:
+                        export.setdefault(f"{name}|{slot}|{o['sample_id']}", {})[v] = order[:args.export_k]
                     for k in (10, 20, 50):
                         hit.setdefault(f"{v} recall@{k}", []).append(right(order[:k]))
                     pools[f"walk+{v}20"] = list(dict.fromkeys(walk + order[:20]))
@@ -173,6 +179,10 @@ def main(argv=None):
     with open(path(args.output), "w") as handle:
         json.dump(res, handle, indent=1)
     print("wrote", args.output)
+    if args.export:
+        with open(path(args.export), "w") as handle:
+            json.dump(export, handle)
+        print("wrote", args.export, f"({len(export)} sample-slots)")
 
 
 if __name__ == "__main__":

@@ -34,6 +34,8 @@
 #                                                    # set ~$0.7 + ~$0.85 + ~$0.3 of Jev; pilots built first if missing
 #   [FINAL_SETS="unseen"] bash experiments/run_jev_followups.sh walk_v2_finals  # step 2: final Choices only over the
 #                                                    # stored base walks: w30 / w10 / rrf10 / rrf20 x 3 orders (~$4)
+#   [GRADED_SETS="unseen"] bash experiments/run_jev_followups.sh graded  # one relation question per candidate over a
+#                                                    # wider pool (set-valued design; ~$1.5-2.5 per set)
 #   bash experiments/run_jev_followups.sh walk_v2_induced  # embedding-induced DAG traversal on unseen labels:
 #                                                    # K=1000 / 2000 retrieved-only and K=1000 closure-answer graphs,
 #                                                    # then pair-macro scoring against the full semantic graph (~$2.0)
@@ -286,6 +288,25 @@ if [ "${1:-all}" = "walk_v2_agentic" ]; then
     python3 experiments/jev_induced_dag.py --score --pilot $P --inputs $SEM \
       --baseline $O/${SET}sem_v2_base.jsonl --responses $RESP \
       --output $O/agentic_score_${SET}.json
+  done
+  exit 0
+fi
+
+if [ "${1:-all}" = "graded" ]; then
+  # set-valued design (set-valued-design-graded-acceptability.md): one relation question per candidate (exact /
+  # broader / too specific / related / unrelated, two wordings) over walk + retrieval + imagined-sample prototypes +
+  # study-mates + broader terms, + one "does any fit?" Noul; GRADED_SETS = unseen (default). ~$1.5-2.5 per set.
+  sem_inputs
+  for SET in ${GRADED_SETS:-unseen}; do
+    v2_files $SET
+    [ -f $O/${SET}sem_v2_base.jsonl ] || { echo "missing $O/${SET}sem_v2_base.jsonl: run walk_v2_layers first"; exit 1; }
+    [ -f $F/prototype_ranks_${SET}.json ] || python3 experiments/prototype_recall.py --sets $SET \
+      --output $O/prototype_recall_${SET}.json --export $F/prototype_ranks_${SET}.json
+    G="--set $SET --pilot $P $HOLD --responses $O/${SET}sem_v2_base.jsonl --inputs $SEM --proto_ranks $F/prototype_ranks_${SET}.json"
+    python3 experiments/jev_graded.py run $G --fake --dry_run --output $O/${SET}_graded.jsonl
+    python3 experiments/jev_graded.py run $G --cache $J/jev_cache.jsonl --output $O/${SET}_graded.jsonl
+    python3 experiments/jev_graded.py score --pilot $P --responses $O/${SET}sem_v2_base.jsonl \
+      --graded $O/${SET}_graded.jsonl --output $O/graded_score_${SET}.json
   done
   exit 0
 fi
