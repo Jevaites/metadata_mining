@@ -105,6 +105,7 @@ def build(args):
 
 
 def embed(args):
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "embeddings"))  # scripts/embeddings
     from embed_subbiomes_keywords import PRICE_PER_1M_TOKENS, embed_unique, estimate_tokens
     texts = list(dict.fromkeys(read_tsv(args.variants)["text"]))
     out = path(args.output)

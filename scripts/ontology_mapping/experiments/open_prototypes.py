@@ -49,6 +49,13 @@ def main(argv=None):
     a.add_argument("--bonus", nargs="+", type=float, default=[0.0, 0.1, 0.2, 0.3, 0.5])
     a.add_argument("--fold_seeds", type=int, default=1)
     a.add_argument("--project_groups", default=V.GROUPS)
+    a.add_argument("--mixes", nargs="*", default=[], help="more mix:A+B+... term vectors (prototype_recall.term_side), "
+                   "usable in --extra_variants, e.g. pooled September + v5 samples")
+    a.add_argument("--sampleability", default=None, help="the v5 variants TSV: adds open_valid_s:<X> arms, where only "
+                   "unseen terms judged sampleable for the slot get the bonus")
+    a.add_argument("--reference", default="open_valid:mix:label+llm_kw_sb_mean",
+                   help="arm every other arm is compared with, at the same bonus (project-group bootstrap)")
+    a.add_argument("--boot", type=int, default=2000)
     a.add_argument("--output", required=True)
     args = a.parse_args(argv)
     ctx, F, _, valid, rctx = C.load_ctx()
@@ -61,7 +68,7 @@ def main(argv=None):
         llms.append((d, s))
     terms = sorted(set(variants.term_id))
     tix = {t: i for i, t in enumerate(terms)}
-    T = PR.term_side(variants, llms, PR.load_h5(args.vectors), terms)
+    T = PR.term_side(variants, llms, PR.load_h5(args.vectors), terms, mixes=args.mixes)
     TM = {v: T[v][0][:, 0, :] for v in VARIANTS + args.extra_variants}  # one prototype per term (means only)
     (kr, K), (sr, B) = load_npz(args.keywords), load_npz(args.sub_biomes)
     samples = select_samples(args.samples, [set(kr), set(sr)])
@@ -70,6 +77,12 @@ def main(argv=None):
     units = samples["study_code"].map(lambda s: groups.get(s, s)).to_numpy()
     print(f"{len(samples)} samples, {len(set(units))} project groups", flush=True)
     arms = ["closed", "open_all:label_syn"] + [f"open_valid:{v}" for v in VARIANTS + args.extra_variants]
+    bad = {}
+    if args.sampleability:
+        sa = read_tsv(args.sampleability)
+        sa = sa[sa["sampleable"] == "False"]
+        bad = {slot: set(sa.loc[sa["slot"] == slot, "term_id"]) for slot in SLOTS}
+        arms += [f"open_valid_s:{v}" for v in VARIANTS + args.extra_variants]
     acc = {}  # (slot, arm, bonus) -> lists
     for seed in range(args.fold_seeds):
         for tr, te in study_folds(units, 5, seed):
@@ -87,6 +100,8 @@ def main(argv=None):
                         vocab, var = terms, "label_syn"
                     else:
                         var = arm.split(":", 1)[1]
+                        if not PR.variant_applies_to_slot(var, slot):
+                            continue
                         vocab = sorted(set(closed) | (valid[slot] & set(terms)))
                     rows = np.array([tix[t] for t in vocab])
                     vec = TM["label_syn"][rows].copy()
@@ -95,6 +110,9 @@ def main(argv=None):
                     vocab = np.array(vocab)
                     for bonus in (args.bonus if arm != "closed" else [0.0]):
                         model = prototype_model(X[a_], y[a_], vec, vocab, 0.5, 0.1, bonus)
+                        if arm.startswith("open_valid_s:"):  # no bonus for unseen terms judged not sampleable
+                            no = unseen_rows & np.isin(vocab, list(bad.get(slot, ())))
+                            model = (model[0], model[1], model[2] - bonus * no)
                         Sc = prototype_scores(X[b_], model)
                         part = np.argpartition(-Sc, 19, axis=1)[:, :20] if Sc.shape[1] > 20 else np.argsort(-Sc, axis=1)
                         top = np.take_along_axis(part, np.argsort(-np.take_along_axis(Sc, part, 1), axis=1), 1)
@@ -105,9 +123,10 @@ def main(argv=None):
                         r20 = np.array([any(P.correct(vocab[j], g) for j in row[:20]) for row, g in zip(top, gold)])
                         took_unseen = ~np.isin(pred, closed)
                         d = acc.setdefault((slot, arm, bonus), {"r1": [], "r5": [], "r20": [], "seen": [], "gold": [],
-                                                                "took_unseen": []})
+                                                                "took_unseen": [], "unit": []})
                         d["r1"].append(right1); d["r5"].append(r5); d["r20"].append(r20)
                         d["seen"].append(seen); d["gold"].append(gold); d["took_unseen"].append(took_unseen)
+                        d["unit"].append(units[b_])
             print(f"seed {seed} fold done", flush=True)
     res = {}
     for (slot, arm, bonus), d in acc.items():
@@ -122,6 +141,20 @@ def main(argv=None):
             "macro top1": float(np.mean([r1[gold == l].mean() for l in labs])),
             "seen-label samples answered with an unseen term": float(tu[seen].mean()),
             "unseen share": float((~seen).mean())}
+    # differences with --reference at the same bonus (same folds, same samples), 95 % project-group bootstrap
+    import imagined_v5_tests as IT
+    for (slot, arm, bonus), d in acc.items():
+        ref = acc.get((slot, args.reference, bonus))
+        if ref is None or arm == args.reference:
+            continue
+        a1, b1 = np.concatenate(d["r1"]).astype(float), np.concatenate(ref["r1"]).astype(float)
+        seen, units_ = np.concatenate(d["seen"]), np.concatenate(d["unit"])
+        inv, W = IT.group_weights(units_, args.boot)
+        m = res[f"{slot}|{arm}|bonus {bonus:g}"]
+        m["d top1 vs reference"] = IT.boot_mean(a1 - b1, inv, W)
+        if (~seen).any():
+            inv_u, W_u = IT.group_weights(units_[~seen], args.boot)
+            m["d unseen top1 vs reference"] = IT.boot_mean((a1 - b1)[~seen], inv_u, W_u)
     with open(path(args.output), "w") as handle:
         json.dump(res, handle, indent=1)
     for slot in SLOTS:
@@ -132,7 +165,10 @@ def main(argv=None):
                 print(f"  {k[len(slot) + 1:]:48s} {m['top1']:.3f} / {m['top1 seen-label samples']:.3f} / "
                       f"{(m['top1 unseen-label samples'] or 0):.3f} | {(m['unseen top5'] or 0):.3f} / "
                       f"{(m['unseen top20'] or 0):.3f} | {m['macro top1']:.3f} | "
-                      f"{m['seen-label samples answered with an unseen term']:.3f}")
+                      f"{m['seen-label samples answered with an unseen term']:.3f}" +
+                      "".join(f" | {lab} {m[k][0]:+.3f} [{m[k][1]:+.3f},{m[k][2]:+.3f}]"
+                              for lab, k in (("d all", "d top1 vs reference"), ("d unseen", "d unseen top1 vs reference"))
+                              if k in m))
     print("wrote", args.output)
 
 

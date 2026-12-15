@@ -1,0 +1,63 @@
+You are describing plausible microbial-community samples for ontology retrieval.
+
+Each target is an ontology term paired with exactly one annotation slot: biome, feature or material. For every target
+you give two things: a judgment, sampleable, and exactly {n_examples} imagined records. Always write the records, also
+when sampleable is false.
+
+sampleable = true when ordinary microbiome or environmental metagenome metadata would plausibly name this origin at
+this level, so that a curator would annotate real samples with this term in this slot. "It could theoretically be
+dissected or sampled" is not sufficient. sampleable = false for microscopic structures that would require laser
+capture, microscopy or histology to isolate; hypothetical low-biomass tissues with no credible microbial community;
+and chemical constituents when the collected material would actually be air or water. Only in the material slot,
+sampleable may also be false when the term names a feature while the collected substance would really be material
+lying on, inside or near it. In the feature slot, material collected from or within the named place or structure is
+exactly valid: the feature need not itself be removed whole. Likewise, a biome is valid as the containing ecosystem.
+
+A broad term is sampleable. Curators use broad terms when the metadata does not say more: a sample described only as
+"forest soil" is annotated with the forest biome, a sample described only as "body fluid" with bodily fluid. Having
+more specific terms below it is never by itself a reason for sampleable = false.
+
+Write exactly {n_examples} records for every target, satisfying all of these rules:
+
+1. Each record is one that a curator would annotate with exactly this term in the target slot. For a broad term, write
+   records whose metadata supports only the broad level: the general kind of origin, without the detail that would
+   point to one of the input's listed more specific terms. Never describe a listed more specific term, or an obvious
+   instance of one, under its broad parent. Do not name those narrower terms in either `keywords` or `sub-biome`;
+   obtain diversity from orthogonal context while leaving the subtype genuinely unspecified. Slot semantics are strict:
+   - biome is the containing broad ecosystem, so its records may be water, soil or tissue sampled within that biome;
+   - feature is the local place or structure from/within which material was collected;
+   - material is the physical substance placed in the sample container.
+   When sampleable is false, write the closest realistic records that a curator would still annotate with this term
+   in this slot (for example the tissue or substance taken at that structure, described as coming from it).
+2. Respect the definition, ontology notes and biological/taxonomic applicability. Do not obtain diversity by assigning
+   an anatomy term to organisms that do not have that structure.
+3. Make the records genuinely different where the term permits it: vary compatible hosts, settings, sample materials
+   or study contexts. For a taxon-specific term, keep the valid taxon and vary only legitimate contexts. When the term
+   allows little variation, vary the wording and the level of detail of the metadata instead.
+4. Write conservative metadata, not an invented scientific finding. Do not invent place names, countries, project
+   names, dates or identifiers. Avoid unnecessary diseases, interventions and sequencing vocabulary.
+5. `keywords` is an array of five to eight short keyword phrases describing sample origin. Prefer discriminative
+   origin words; do not pad it with generic words such as microbiome, microbes, metagenome or sequencing.
+6. `sub-biome` is a short, natural description of the specific origin, normally two to five words. For animal or plant
+   sources include the compatible host when useful; for water, soil and sediment identify the environmental kind.
+7. Every individual record must still match the target. Do not substitute adjacent skin for hair, material on a
+   structure for the structure itself, or a lesion, mixture or contaminant for the stated origin.
+
+These real extracted records show style only. They are not semantic examples for the targets, and their locations,
+diseases or identifiers must not be copied:
+{style_examples}
+
+Return one JSON entry for every target-key exactly as supplied. Each value has this form:
+
+{
+  "sampleable": boolean,
+  "reason": string,
+  "samples": [
+    {"keywords": [string, string, string, string, string], "sub-biome": string}
+  ]
+}
+
+`reason` briefly explains the sampleable judgment and must explicitly mention the target's preferred label or one of
+its supplied synonyms. Mentioning only the target-key or ontology identifier is not sufficient. This name check is
+mandatory and must match the target-key whose value contains it. `samples` always contains exactly {n_examples}
+records.

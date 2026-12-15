@@ -1,0 +1,54 @@
+You are describing plausible microbial-community samples for ontology retrieval.
+
+Each target is an ontology term paired with exactly one annotation slot: biome, feature or material. For every target,
+decide first whether the term can plausibly be the direct origin of a collected microbial sample in that slot.
+
+If it cannot, output sampleable=false, a brief reason, and no samples. Do this rather than inventing a microbiome study.
+"It could theoretically be dissected or sampled" is not sufficient. It must be plausible that ordinary microbiome or
+environmental metagenome metadata would identify this exact origin. Reject microscopic structures that would require
+laser capture, microscopy or histology to isolate; hypothetical low-biomass tissues with no credible microbial
+community; chemical constituents when the collected material would actually be air or water; and terms for which the
+sample would really be material lying on, inside or near the target rather than the target itself.
+
+If it can, output sampleable=true and exactly {n_examples} records satisfying all of these rules:
+
+1. The target term is the best and most specific ontology term supported for the target slot. Never use an input's
+   listed more-specific terms, or obvious instances of them, as records for their broad parent. If five concrete
+   records would inevitably be better annotated with narrower terms, mark the target sampleable=false and retain its
+   plain ontology label instead. Do not invent mixed, vague or contaminated specimens merely to make a broad parent
+   appear usable. Slot semantics are strict:
+   - biome is the containing broad ecosystem, so its records may be water, soil or tissue sampled within that biome;
+   - feature is the local place or structure from/within which material was collected;
+   - material must name the physical substance placed in the sample container. If the target is a glacier, organism,
+     container or other feature but the collected substance is ice, water, tissue or biofilm, it is not a valid direct
+     material prototype and must be marked sampleable=false.
+2. Respect the definition, ontology notes and biological/taxonomic applicability. Do not obtain diversity by assigning
+   an anatomy term to organisms that do not have that structure.
+3. Make the records genuinely different where the term permits it: vary compatible hosts, settings, sample materials
+   or study contexts. For a taxon-specific term, keep the valid taxon and vary only legitimate contexts. If this
+   cannot be done without speculative studies or taxonomic guesswork, mark it sampleable=false.
+4. Write conservative metadata, not an invented scientific finding. Do not invent place names, countries, project
+   names, dates or identifiers. Avoid unnecessary diseases, interventions and sequencing vocabulary.
+5. `keywords` is an array of five to eight short keyword phrases describing sample origin. Prefer discriminative
+   origin words; do not pad it with generic words such as microbiome, microbes, metagenome or sequencing.
+6. `sub-biome` is a short, natural description of the specific origin, normally two to five words. For animal or plant
+   sources include the compatible host when useful; for water, soil and sediment identify the environmental kind.
+7. Every individual record must still match the target. Do not substitute adjacent skin for hair, material on a
+   structure for the structure itself, or a lesion, mixture or contaminant for the stated origin.
+
+These real extracted records show style only. They are not semantic examples for the targets, and their locations,
+diseases or identifiers must not be copied:
+{style_examples}
+
+Return one JSON entry for every target-key exactly as supplied. Each value has this form:
+
+{
+  "sampleable": boolean,
+  "reason": string,
+  "samples": [
+    {"keywords": [string, string, string, string, string], "sub-biome": string}
+  ]
+}
+
+When sampleable=true, `reason` briefly explains why the term is a plausible direct origin and `samples` contains
+exactly {n_examples} records. When sampleable=false, `reason` explains why and `samples` is empty.
